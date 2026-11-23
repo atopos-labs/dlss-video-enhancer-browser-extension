@@ -2,6 +2,35 @@
 
 Tested November 23, 2026, on Windows with a GeForce RTX 4060 Laptop GPU, NVIDIA driver 621.14 and Chrome 157.0.8103.80. Chrome used a dedicated headless profile.
 
+## Version 0.12.0 — 4K playback and transport fidelity
+
+Tested November 24 on the RTX 4060 Laptop GPU in a separate, muted Chrome profile. Both public videos exposed 1920×1080 NV12 SDR frames. Tests selected 3840×2160 output, Strong detail, and the split comparison, with experimental temporal processing off. Native proofs logged NGX D3D11 SuperSampling evaluation and NVENC encoding.
+
+| Public YouTube source | Source FPS | First processed picture | Measured playback | Processed frames | Displayed FPS | Median / p95 picture lag |
+|---|---:|---:|---:|---:|---:|---:|
+| Maki / Beggin’ anime edit | 23.976 | 3.24 s | 15 s | 360 | 23.99 | 57 / 63 ms |
+| Big Buck Bunny | 60 | 5.26 s | 30 s | 1,717 | 57.22 | 51 / 66 ms |
+| Big Buck Bunny, repeat | 60 | 4.24 s | 30 s | 1,777 | 59.22 | 55 / 63 ms |
+
+The first-picture timer starts after the test popup applies the settings. YouTube plays the original during startup. Each playback measurement starts two seconds after the first visible DLSS picture. FPS counts canvas draws, and lag compares their timestamps to the original media clock. Timing percentiles use the last 300 samples. The anime run recorded zero drops. In the Bunny run the browser submitted 1,740 frames, the helper rejected three, and the player recorded 25 stale drops, including capture work. Counts at each stage can include work crossing a sample boundary. Physical speaker timing was outside the test. [Anime source](https://www.youtube.com/watch?v=sPyd8I220GI&t=30) · [60 FPS source](https://www.youtube.com/watch?v=aqz-KE-bpKQ&t=30)
+
+For comparison, the extension from commit `c0def70` and its previous native helper ran the same 30-second Bunny benchmark in another muted profile, with the same 1080p source, 4K output, Strong detail, divider and warmup rule. It drew 1,529 frames (51.0 FPS) and measured 109 / 130 ms median / p95 picture lag. Its first processed picture took 6.88 seconds. Across these runs the new helper rejected 2–3 frames per 30 seconds, compared with 125 on the previous build. Playback offsets and system load can vary between YouTube sessions.
+
+The old-release anime rerun encountered a sponsored video and yielded no comparable measurement. The benchmark now stops when the requested content fails to become ready within its ad wait.
+
+The native proof compared each decoded 4K H.264 stream against a lossless 4K NV12 readback of the same Strong DLSS output. PSNR compares the aligned 8-bit BT.709 limited-range YUV samples. These measurements isolate the compression added between the GPU and the player.
+
+| 4K reference | Frames | QP 19 PSNR | QP 16 PSNR | Encoded size increase |
+|---|---:|---:|---:|---:|
+| Pan with moving subject | 48 | 54.17 dB | 55.07 dB | 22% |
+| Photo pan and cut | 60 | 49.26 dB | 50.96 dB | 56% |
+
+The helper uses QP 16 for the slower 4K cadence and QP 19 for the faster one. The live responses on the two public videos confirmed both settings. A second 15-second anime sample drew all 360 frames at 62 ms median lag. The local 23.976 FPS fixture drew 216 frames in nine seconds. A separate local test verified the paused split, keyboard and pointer movement, 2× zoom, seek, fullscreen and disabling comparison.
+
+The looped local 1080p30 HTML5 fixture averaged 29.44 displayed FPS at 4K over 15 seconds, with 67 ms median picture lag. The first DLSS picture appeared after 4.46 seconds.
+
+One 60 FPS run missed the 4.5-second deadline for resuming inter-frame output after a fullscreen seek. The extension now ignores callbacks from a closed decoder and requests a fresh keyframe after a seek. The repeat run resumed in fullscreen and returned to the original picture on disable. The anime seek also resumed. An authenticated loopback check decoded lossless 1440p and 4K frames to the helper’s exact checksums. Each target completed eight of eight requests. Wrong origin, token and output were rejected with HTTP 403, 401 and 400, respectively.
+
 ## Source cadence, presentation lag, and Strong detail
 
 The video from the screenshot exposed 1920×1080 SDR frames at **23.976 FPS** in the muted test browser. With Strong detail and the original 95 ms buffer, it displayed 230 processed 4K frames in ten seconds, with 103 ms median picture lag against the browser media clock. A trial allowing the buffer to grow to 110 ms displayed 237 frames in ten seconds and increased median picture lag to 116 ms. The release uses a lower buffer limit for streams around 30 FPS and below. [YouTube test video](https://www.youtube.com/watch?v=sPyd8I220GI&t=30)

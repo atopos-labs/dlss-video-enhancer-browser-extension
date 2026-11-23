@@ -17,7 +17,7 @@ public:
         if (library) FreeLibrary(library);
     }
 
-    void initialize(ID3D11Device* device, ID3D11Texture2D* texture, UINT width, UINT height, UINT keyInterval) {
+    void initialize(ID3D11Device* device, ID3D11Texture2D* texture, UINT width, UINT height, UINT keyInterval, UINT qp) {
         library = LoadLibraryExW(L"nvEncodeAPI64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!library) throw std::runtime_error("NVENC driver library unavailable");
         using CreateInstance = NVENCSTATUS(NVENCAPI*)(NV_ENCODE_API_FUNCTION_LIST*);
@@ -43,7 +43,7 @@ public:
         config.gopLength = keyInterval;
         config.frameIntervalP = 1;
         config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CONSTQP;
-        config.rcParams.constQP = {19, 19, 19};
+        config.rcParams.constQP = {qp, qp, qp};
         config.rcParams.enableLookahead = 0;
         config.rcParams.zeroReorderDelay = keyInterval > 1;
         config.rcParams.multiPass = NV_ENC_MULTI_PASS_DISABLED;

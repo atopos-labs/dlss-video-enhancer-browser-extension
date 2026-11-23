@@ -10,13 +10,15 @@ This is a one-tab, one-GPU prototype. Input is 1080p NV12 or I420 at normal play
 | 1800p | 3200×1800 | Balanced |
 | 4K (2160p) | 3840×2160 | Performance |
 
-The output setting persists and defaults to 4K. Changing it during playback shows the original while DLSS switches targets and checks frame timing. The 4K inter-frame path displayed 54.5 FPS from a public 1080p60 YouTube video and 29.3 FPS from a local 1080p30 clip on an RTX 4060 Laptop GPU. See the verification report for window lengths and timing.
+The output setting persists and defaults to 4K. During startup and resolution changes the original picture stays visible while one frame initializes the GPU. In muted Chrome on an RTX 4060 Laptop GPU, the 4K comparison displayed 57.2 and 59.2 FPS in two 30-second runs of a 60 FPS YouTube video. See the verification report for startup and picture lag.
 
 During playback, the popup reports displayed FPS against the estimated source cadence, along with picture lag and median transfer and helper times. Transfer includes browser copying and loopback I/O. The helper time includes native upload, DLSS and output preparation. A late frame is dropped while a recent processed picture remains valid. If delivery stays too slow, the player returns to the original and waits for timely frames before showing DLSS again.
 
 When NVENC and WebCodecs are available, the helper hardware-encodes DLSS textures as H.264 without reading raw output pixels back to CPU memory. At 4K, the stream uses predicted frames with one reference and a keyframe at least every 30 encoded frames. Chrome accepts dependency packets in order and requests a fresh keyframe when a reference is missing. Independent H.264 frames remain available if inter-frame decoding stalls. Chrome keeps up to six requests in flight and adjusts its presentation buffer to recent frame arrival times. Paused comparison and the fallback transport use lossless NV12, with LZ4 compression when it saves enough bytes. Audio still uses YouTube’s own playback clock. [NVIDIA NVENC](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/nvenc-video-encoder-api-prog-guide/index.html) · [WebCodecs H.264](https://www.w3.org/TR/webcodecs-avc-codec-registration/) · [LZ4](https://github.com/lz4/lz4/tree/v1.10.0)
 
 Enable **Compare original and DLSS** in the popup to put the original picture on the left and DLSS on the right. Drag the divider, or focus its handle and use the arrow keys. The two sides use the same decoded frame. Pause and select **2× zoom** in the player to magnify the same center crop on both sides. Playback resumes at the normal size.
+
+For 4K video around 24–30 FPS, the helper uses lighter H.264 compression (QP 16) once Chrome measures the cadence. Faster sources use QP 19 to limit transfer time. Both settings encode the output of the same DLSS model.
 
 **Detail boost** applies luma sharpening after DLSS. Choose **Standard** for a mild effect or **Strong** for more edge contrast. The processed side is labeled with the applied setting. The verification report shows the measured effect on fidelity.
 
@@ -86,6 +88,12 @@ ffmpeg -i .test/local-60fps.mp4 -t 2 -pix_fmt yuv420p -f rawvideo -y .test/motio
 $env:DLSS_TEST_OUTPUT = '2160p'
 $env:DLSS_REQUIRE_INTERFRAME = '1'
 node tools/chrome-test.mjs 'https://www.youtube.com/watch?v=aqz-KE-bpKQ' temporal 8
+
+# Measure first-picture wait, then 4K playback with Strong detail and the divider.
+$env:DLSS_TEST_STEADY = '1'
+$env:DLSS_TEST_DETAIL = '2'
+node tools/chrome-test.mjs 'https://www.youtube.com/watch?v=aqz-KE-bpKQ&t=30' live-compare 30
+node tools/chrome-test.mjs 'https://www.youtube.com/watch?v=sPyd8I220GI&t=30' live-compare 15
 ```
 
 The Chrome harness uses a dedicated profile under `.test` and mutes its browser audio. Set `$env:DLSS_CHROME` to an alternate Chrome executable path when needed. Register the ID printed by the harness if Chrome reports a missing host. In an ordinary YouTube tab, select the extension’s isolated world in DevTools and evaluate `metrics()` for counters and timing percentiles or `clearStats()` to start a new measurement.

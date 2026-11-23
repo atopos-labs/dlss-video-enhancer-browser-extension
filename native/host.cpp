@@ -1,3 +1,4 @@
+#define CPPHTTPLIB_RECV_BUFSIZ size_t(64 * 1024)
 #include <httplib.h>
 #include <windows.h>
 #include <bcrypt.h>
@@ -16,11 +17,13 @@
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -212,16 +215,17 @@ public:
         frameHasDetail = true;
     }
 
-    bool encodeVideo(std::string& output, UINT keyInterval = 1, bool forceKey = true, bool* key = nullptr) {
+    bool encodeVideo(std::string& output, UINT keyInterval = 1, bool forceKey = true, bool* key = nullptr, UINT qp = 19) {
         if (encoderUnavailable) return false;
         try {
             auto* frame = frameHasDetail ? detailTexture.Get() : result.Get();
-            if (!encoder || encoderTexture != frame || encoderKeyInterval != keyInterval) {
+            if (!encoder || encoderTexture != frame || encoderKeyInterval != keyInterval || encoderQp != qp) {
                 encoder.reset();
                 auto initializedEncoder = std::make_unique<Nvenc>();
-                initializedEncoder->initialize(device.Get(), frame, outputWidth, outputHeight, keyInterval);
+                initializedEncoder->initialize(device.Get(), frame, outputWidth, outputHeight, keyInterval, qp);
                 encoder = std::move(initializedEncoder);
                 encoderKeyInterval = keyInterval;
+                encoderQp = qp;
                 encoderTexture = frame;
                 forceKey = true;
             }
@@ -449,6 +453,7 @@ private:
     std::unique_ptr<Nvenc> encoder;
     bool encoderUnavailable = false;
     UINT encoderKeyInterval = 0;
+    UINT encoderQp = 0;
     ID3D11Texture2D* encoderTexture = nullptr;
     ComPtr<ID3D11Texture2D> detailTexture;
     ComPtr<ID3D11ShaderResourceView> detailView;
@@ -521,7 +526,8 @@ static int videoProof(Dlss& dlss, const OutputProfile& profile, const wchar_t* i
         const bool retained = dlss.renderVideo(source.data(), false, false, false, temporal ? &time : nullptr);
         if (detail) dlss.applyDetail(detail);
         if (keyInterval) {
-            if (!dlss.encodeVideo(result, keyInterval, frames % keyInterval == 0 || (temporal && !retained))) {
+            const UINT qp = keyInterval > 1 && fps <= 30 ? 16 : 19;
+            if (!dlss.encodeVideo(result, keyInterval, frames % keyInterval == 0 || (temporal && !retained), nullptr, qp)) {
                 throw std::runtime_error("Hardware bitstream unavailable");
             }
         } else {
@@ -582,6 +588,36 @@ static bool matchesSecret(std::string_view supplied, std::string_view expected) 
     return difference == 0;
 }
 
+// Several loopback uploads may finish during one GPU evaluation. Admit the
+// oldest waiting capture first so a newer request cannot invalidate its history.
+class FrameQueue {
+public:
+    bool acquire(uint64_t id) {
+        std::unique_lock lock(mutex);
+        const auto entry = waiting.insert(id);
+        const bool granted = available.wait_for(lock, std::chrono::milliseconds(35),
+            [&] { return !busy && waiting.begin() == entry; });
+        waiting.erase(entry);
+        if (granted) busy = true;
+        else available.notify_all();
+        return granted;
+    }
+
+    void unlock() {
+        {
+            std::lock_guard lock(mutex);
+            busy = false;
+        }
+        available.notify_all();
+    }
+
+private:
+    std::mutex mutex;
+    std::condition_variable available;
+    std::multiset<uint64_t> waiting;
+    bool busy = false;
+};
+
 static int serve(std::string origin, const std::filesystem::path& runtime, const std::filesystem::path& data) {
     if (origin.ends_with('/')) origin.pop_back();
     if (!validOrigin(origin)) throw std::runtime_error("Expected a Chrome extension origin");
@@ -603,13 +639,14 @@ static int serve(std::string origin, const std::filesystem::path& runtime, const
     const OutputProfile* currentProfile = nullptr;
     bool configured = false;
     std::string backendError;
-    std::timed_mutex evaluation;
+    FrameQueue evaluation;
     uint64_t lastFrameId = 0;
     uint64_t lastEncodedId = 0, lastStreamEpoch = 0;
     bool lastUsedTemporal = false;
     unsigned lastUsedDetail = 0;
     httplib::Server server;
     server.new_task_queue = [] { return new httplib::ThreadPool(8, 4); };
+    server.set_tcp_nodelay(true);
     server.set_keep_alive_max_count(300);
     server.set_keep_alive_timeout(2);
     server.set_read_timeout(2);
@@ -626,7 +663,7 @@ static int serve(std::string origin, const std::filesystem::path& runtime, const
         response.set_header("Access-Control-Allow-Origin", origin);
         response.set_header("Vary", "Origin");
         response.set_header("Cache-Control", "no-store");
-        response.set_header("Access-Control-Expose-Headers", "X-DLSS-History, X-DLSS-Reference, X-DLSS-Detail");
+        response.set_header("Access-Control-Expose-Headers", "Server-Timing, X-DLSS-History, X-DLSS-Reference, X-DLSS-Detail, X-DLSS-Drop, X-DLSS-QP");
     };
     server.Options("/frame", [&](const httplib::Request& request, httplib::Response& response) {
         if (!allowedOrigin(request)) { response.status = 403; return; }
@@ -636,7 +673,18 @@ static int serve(std::string origin, const std::filesystem::path& runtime, const
         response.set_header("Access-Control-Max-Age", "300");
         response.status = 204;
     });
-    server.Post("/frame", [&](const httplib::Request& request, httplib::Response& response) {
+    server.Post("/frame", [&](const httplib::Request& request, httplib::Response& response,
+            const httplib::ContentReader& readBody) {
+        // Drain even rejected requests so keep-alive connections remain on a frame boundary.
+        // Each worker reuses its upload allocation across requests.
+        thread_local std::string pixels;
+        pixels.clear();
+        pixels.reserve(inputYuvBytes);
+        if (!readBody([&](const char* chunk, size_t size) {
+            if (size > inputYuvBytes - pixels.size()) return false;
+            pixels.append(chunk, size);
+            return true;
+        })) return;
         if (!allowedOrigin(request)) { response.status = 403; return; }
         headers(response);
         if (!matchesSecret(request.get_header_value("Authorization"), authorization)) {
@@ -654,7 +702,7 @@ static int serve(std::string origin, const std::filesystem::path& runtime, const
         const unsigned detail = detailParam == "2" ? 2 : detailParam == "1" ? 1 : 0;
         uint64_t frameId = 0, streamEpoch = 0;
         FrameTime time{};
-        if (request.body.size() != inputYuvBytes || request.get_header_value("Content-Type") != "application/octet-stream" ||
+        if (pixels.size() != inputYuvBytes || request.get_header_value("Content-Type") != "application/octet-stream" ||
             (layout != "i420" && layout != "nv12") || (matrix != "709" && matrix != "601") ||
             (range != "full" && range != "limited") || !profile ||
             (!detailParam.empty() && detail == 0) ||
@@ -666,12 +714,16 @@ static int serve(std::string origin, const std::filesystem::path& runtime, const
             return;
         }
         const auto queued = Clock::now();
-        std::unique_lock gate(evaluation, std::defer_lock);
-        // Let the next request overlap a response write without accumulating stale GPU work.
-        if (!gate.try_lock_for(std::chrono::milliseconds(25))) { response.status = 429; return; }
+        if (!evaluation.acquire(frameId)) {
+            response.set_header("X-DLSS-Drop", "busy");
+            response.status = 429;
+            return;
+        }
+        std::unique_lock gate(evaluation, std::adopt_lock);
         // Concurrent HTTP uploads can reach the GPU out of capture order.
         if (frameId && frameId <= lastFrameId && (interframe || temporal || lastUsedTemporal ||
             detail != lastUsedDetail || profile != currentProfile)) {
+            response.set_header("X-DLSS-Drop", "superseded");
             response.status = 429;
             return;
         }
@@ -697,7 +749,7 @@ static int serve(std::string origin, const std::filesystem::path& runtime, const
                 dlss->configure(*profile);
                 configured = true;
             }
-            const bool reused = dlss->renderVideo(request.body.data(), layout == "nv12", range == "full", matrix == "601",
+            const bool reused = dlss->renderVideo(pixels.data(), layout == "nv12", range == "full", matrix == "601",
                 temporal ? &time : nullptr);
             if (temporal) response.set_header("X-DLSS-History", reused ? "reused" : "reset");
             if (detail) {
@@ -708,8 +760,12 @@ static int serve(std::string origin, const std::filesystem::path& runtime, const
                 const bool restart = !lastEncodedId || streamEpoch != lastStreamEpoch || (temporal && !reused) ||
                     request.get_param_value("key") == "1";
                 bool idr = false;
-                encoded = dlss->encodeVideo(response.body, videoKeyInterval, restart, &idr);
-                if (encoded) response.set_header("X-DLSS-Reference", std::to_string(idr ? 0 : lastEncodedId));
+                const UINT qp = request.get_param_value("fidelity") == "high" ? 16 : 19;
+                encoded = dlss->encodeVideo(response.body, videoKeyInterval, restart, &idr, qp);
+                if (encoded) {
+                    response.set_header("X-DLSS-Reference", std::to_string(idr ? 0 : lastEncodedId));
+                    response.set_header("X-DLSS-QP", std::to_string(qp));
+                }
                 lastEncodedId = encoded ? frameId : 0;
                 lastStreamEpoch = streamEpoch;
             } else if (packing == "avc") {

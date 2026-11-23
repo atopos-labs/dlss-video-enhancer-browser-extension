@@ -131,8 +131,9 @@ try {
   if (!isolated) throw Error("Extension context missing: " + JSON.stringify(await run("({url:location.href,title:document.title,text:document.body?.innerText.slice(0,200)})")));
   if (process.env.DLSS_TEST_FIXED_DELAY === "1") await run("updateStreamDelay = () => {}", isolated.id);
   if (!local) {
+    let contentReady = false;
     for (let elapsed = 0; elapsed < 60; elapsed++) {
-      if (await run(`(() => {
+      contentReady = await run(`(() => {
         const p = document.querySelector("#movie_player");
         const v = p?.querySelector("video");
         if (p?.matches(".ad-showing, .ad-interrupting")) {
@@ -141,9 +142,12 @@ try {
           return false;
         }
         return p && v?.readyState >= 2;
-      })()`)) break;
+      })()`);
+      if (contentReady) break;
       await delay(1000);
     }
+    if (!contentReady) throw Error("YouTube did not present the requested video within 60 seconds: " +
+      await run('document.querySelector("#movie_player")?.className ?? document.title'));
     const state = await run(`(() => {
       const player = document.querySelector("#movie_player");
       const video = document.querySelector("video");
@@ -454,10 +458,33 @@ try {
         temporal || mode === "live-compare", temporal, detail)});
     }
     else await run("chrome.storage.local.set({enabled:true})", isolated.id);
-    await delay(7000);
+    if (process.env.DLSS_TEST_STEADY === "1") {
+      const started = performance.now();
+      let ready = false;
+      while (performance.now() - started < 35000) {
+        ready = await run("!!lastShown && !overlay.hidden && !lastShown.still", isolated.id);
+        if (ready) break;
+        await delay(100);
+      }
+      console.log(JSON.stringify({firstPictureWaitMs:Math.round(performance.now() - started), ready}));
+      if (!ready) throw Error("No processed picture during startup: " + await run("status", isolated.id));
+      await delay(2000);
+    } else await delay(7000);
     await run("clearStats()", isolated.id);
+    if (process.env.DLSS_TEST_TRACE === "1") await run(`(() => {
+      globalThis.frameTrace = [];
+      globalThis.traceTimer = setInterval(() => {
+        const { delivered, submitted, busyDrops, helperDrops, gpuBusyDrops, supersededDrops,
+          staleDrops, status, qp } = metrics();
+        frameTrace.push({ delivered, submitted, busyDrops, helperDrops, gpuBusyDrops,
+          supersededDrops, staleDrops, status, qp, media:video?.currentTime });
+      }, 1000);
+    })()`, isolated.id);
     await delay(1000 * Number(duration));
     const playback = await run("metrics()", isolated.id);
+    if (process.env.DLSS_TEST_TRACE === "1") console.log(JSON.stringify({
+      trace:await run("clearInterval(traceTimer); frameTrace", isolated.id)
+    }));
     console.log(JSON.stringify({playback}, null, 2));
     if (detail && playback.shownDetail !== detail) throw Error("Expected Detail boost level was unavailable during playback");
     if (process.env.DLSS_REQUIRE_INTERFRAME === "1" && !playback.interframe) {
@@ -513,7 +540,11 @@ try {
           if (active) break;
           await delay(250);
         }
-        if (!active) throw Error("Inter-frame output did not resume after the seek");
+        if (!active) throw Error("Inter-frame output did not resume after the seek: " +
+          JSON.stringify(await run(`({status, width:video?.videoWidth, height:video?.videoHeight,
+            readyState:video?.readyState, seeking:video?.seeking, paused:video?.paused, streamFailure,
+            interframe:session?.interframe, pending:pending.size, queue:presentationQueue.length,
+            ad:!!video?.closest(".ad-showing, .ad-interrupting")})`, isolated.id)));
       }
       console.log(JSON.stringify({actions, afterSeek:await run(`({
         time:video.currentTime, seeking:video.seeking, displayed:stats.delivered,

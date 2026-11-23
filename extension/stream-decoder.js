@@ -58,10 +58,11 @@ class StreamDecoder {
   }
 
   fail(reason) {
-    this.fallback(reason, this.close());
+    if (!this.closed) this.fallback(reason, this.close());
   }
 
   close() {
+    this.closed = true;
     const ids = [...this.waiting.keys()];
     clearTimeout(this.timer);
     this.timer = undefined;

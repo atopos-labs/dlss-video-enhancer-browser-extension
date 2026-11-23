@@ -16,7 +16,8 @@ window.addEventListener("message", event => {
     if (disableAvc) { streaming = false; return; }
     if (!Number.isSafeInteger(id)) return;
     if (inFlight >= (streaming ? inFlightLimit : 2)) { channel.postMessage({ id, dropped: true }); return; }
-    if (!(pixels instanceof ArrayBuffer) || pixels.byteLength !== inputBytes) {
+    const size = pixels instanceof Blob ? pixels.size : pixels instanceof ArrayBuffer ? pixels.byteLength : 0;
+    if (size !== inputBytes) {
       channel.postMessage({ id, error: "Invalid input frame." });
       return;
     }
@@ -32,6 +33,7 @@ window.addEventListener("message", event => {
       if (detail) query.set("detail", String(detail));
       if (useAvc && stream) {
         query.set("epoch", stream.epoch);
+        if (stream.highFidelity) query.set("fidelity", "high");
         if (stream.key) query.set("key", "1");
       }
       if (history) {
@@ -46,9 +48,12 @@ window.addEventListener("message", event => {
         credentials: "omit",
         cache: "no-store",
         redirect: "error",
-        signal: AbortSignal.timeout(output === initializedOutput ? 4000 : 12000)
+        signal: AbortSignal.timeout(output === initializedOutput ? 4000 : 30000)
       });
-      if (response.status === 429) { channel.postMessage({ id, dropped: true }); return; }
+      if (response.status === 429) {
+        channel.postMessage({ id, dropped: true, dropReason: response.headers.get("X-DLSS-Drop") });
+        return;
+      }
       if (!response.ok) {
         throw new Error(response.status === 503 ? (await response.text()).slice(0, 200) :
           "Local frame transport returned HTTP " + response.status);
@@ -75,6 +80,7 @@ window.addEventListener("message", event => {
       const nativeMs = Number(/dlss;dur=([\d.]+)/.exec(timing)?.[1]);
       const queueMs = Number(/gpuqueue;dur=([\d.]+)/.exec(timing)?.[1] ?? 0);
       channel.postMessage({ id, pixels: wire, avcPacket, compressed, nativeMs, queueMs, wireBytes: wire.byteLength,
+        qp: Number(response.headers.get("X-DLSS-QP")) || undefined,
         history: response.headers.get("X-DLSS-History"), reference, detail: detailLevel(Number(response.headers.get("X-DLSS-Detail"))) }, [wire]);
     } catch (error) {
       channel.postMessage({ id, error: error.name === "TimeoutError" ?
@@ -83,5 +89,5 @@ window.addEventListener("message", event => {
       inFlight--;
     }
   };
-  channel.postMessage({ ready: true });
+  channel.postMessage({ ready: true, blobUpload: true });
 });

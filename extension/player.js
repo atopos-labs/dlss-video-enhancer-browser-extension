@@ -124,6 +124,7 @@ let presentationTick;
 let streamDelay = initialStreamDelay;
 const arrivalLags = [];
 let delaySamples = 0;
+let slowSource = false;
 const sourceIntervals = [];
 let previousSourceFrame;
 let nextFrameId = 0;
@@ -146,7 +147,7 @@ const mediaEvents = ["seeking", "seeked", "loadstart", "emptied", "resize", "enc
 
 function clearStats() {
   stats = { since: performance.now(), eligible: 0, submitted: 0, busyDrops: 0, staleDrops: 0,
-    helperDrops: 0, peakInFlight: 0, timely: 0, delivered: 0, presentationTimes: [], historyFrames: 0, historyResets: 0,
+    helperDrops: 0, gpuBusyDrops: 0, supersededDrops: 0, peakInFlight: 0, timely: 0, delivered: 0, presentationTimes: [], historyFrames: 0, historyResets: 0,
     latency: [], sync: [], native: [], capture: [], transport: [], helperQueue: [], draw: [], wireMiB: [] };
 }
 clearStats();
@@ -183,7 +184,8 @@ function metrics() {
     temporal, temporalSupported: session?.temporal, shownHistory: lastShown?.history,
     detailBoost, maxDetailLevel: session?.maxDetailLevel, shownDetail: lastShown?.detail || 0,
     historyFrames: stats.historyFrames, historyResets: stats.historyResets,
-    helperDrops: stats.helperDrops, peakInFlight: stats.peakInFlight,
+    helperDrops: stats.helperDrops, gpuBusyDrops: stats.gpuBusyDrops, supersededDrops: stats.supersededDrops,
+    qp: lastShown?.qp, peakInFlight: stats.peakInFlight,
     deliveredFps: stats.delivered / seconds,
     recentFps: stats.presentationTimes.length / Math.min(rateWindow / 1000, Math.max(seconds, 1)),
     sourceFps, streamDelayMs: session?.streaming ? Math.round(streamDelay) : null,
@@ -263,6 +265,10 @@ function reset(event) {
     session.decoder = undefined;
     session.forceKey = false;
   }
+  if (event?.type === "seeked" && session?.streaming && session.supportsInterframe) {
+    session.interframe = true;
+    session.forceKey = true;
+  }
   for (const job of pending.values()) {
     job.original?.close();
     job.original = undefined;
@@ -291,7 +297,7 @@ function fail(message) {
 
 function startSession() {
   const control = chrome.runtime.connect({ name: "dlss-player" });
-  const current = { control };
+  const current = { control, captureBuffers: [] };
   session = current;
   status = "Starting the DLSS helper…";
   current.timeout = setTimeout(() => fail("Local transport did not start. Showing the original."), 5000);
@@ -304,6 +310,7 @@ function startSession() {
     if (current.frame || !Number.isInteger(port) || !/^[a-f0-9]{64}$/.test(token)) return;
     current.streaming = avc === true && typeof VideoDecoder !== "undefined";
     current.interframe = avcInter === true;
+    current.supportsInterframe = current.interframe;
     current.temporal = temporal === true;
     current.maxDetailLevel = strongDetail === true ? 2 : detail === true ? 1 : 0;
     const limit = current.streaming ? streamingInFlightLimit ?? inFlightLimit : inFlightLimit;
@@ -322,6 +329,7 @@ function startSession() {
         if (data.ready) {
           clearTimeout(current.timeout);
           current.ready = true;
+          current.blobUpload = data.blobUpload === true;
           status = "Waiting for a processed frame…";
         } else {
           receive(data);
@@ -363,6 +371,9 @@ function receive(result) {
       return;
     }
     const current = session;
+    // Encoded output proves the helper is warm even when the decoder needs a
+    // second packet before it releases its first picture.
+    current.warmedOutput = job.output;
     if (!current.decoder) {
       const fallback = (reason, ids) => {
         current.decoder = undefined;
@@ -382,7 +393,7 @@ function receive(result) {
   }
   pending.delete(job.id);
   if (result.streamFailure && job.generation === generation) streamFailure = result.streamFailure;
-  if (result.pixels || result.decodedFrame) {
+  if (job.generation === generation && (result.pixels || result.decodedFrame)) {
     session.warmedOutput = job.output;
     if (!job.still) session.streaming = Boolean(result.decodedFrame);
   }
@@ -390,6 +401,8 @@ function receive(result) {
     if (job.generation === generation) {
       if (result.dependency) stats.staleDrops++;
       else stats.helperDrops++;
+      if (result.dropReason === "busy") stats.gpuBusyDrops++;
+      if (result.dropReason === "superseded") stats.supersededDrops++;
     }
     job.original?.close();
     return;
@@ -423,6 +436,7 @@ function clearPresentationQueue() {
   for (const { job, result } of presentationQueue.splice(0)) closeFrame(job, result);
   arrivalLags.length = 0;
   delaySamples = 0;
+  slowSource = false;
   streamDelay = initialStreamDelay;
 }
 
@@ -432,9 +446,10 @@ function updateStreamDelay(lag) {
   if (arrivalLags.length > 32) arrivalLags.shift();
   if (++delaySamples % 8 || arrivalLags.length < 8) return;
   const sorted = [...arrivalLags].sort((a, b) => a - b);
-  const slowSource = sourceIntervals.length >= 8 && summary(sourceIntervals).median >= 32;
+  slowSource = sourceIntervals.length >= 8 && summary(sourceIntervals).median >= 32;
   const limit = slowSource ? slowStreamDelayLimit : initialStreamDelay;
-  const target = Math.max(minStreamDelay, Math.min(limit, sorted[Math.ceil(sorted.length * 0.9) - 1] + 7));
+  // The display callback already rounds presentation up to a refresh boundary.
+  const target = Math.max(minStreamDelay, Math.min(limit, sorted[Math.ceil(sorted.length * 0.8) - 1]));
   // Give a slow burst room quickly, then lower the delay gradually to preserve cadence.
   streamDelay += Math.max(-5, Math.min(15, target - streamDelay));
 }
@@ -447,7 +462,8 @@ function schedulePresentation() {
     const due = video.currentTime - streamDelay / 1000;
     if (lastShown || (presentationQueue.length >= 2 && now >= resumeAfter)) {
       const oldest = video.currentTime - maxPictureGap / 1000;
-      while (presentationQueue[0]?.job.mediaTime < oldest) {
+      // Allow one refresh of jitter before skipping a superseded picture.
+      while (presentationQueue[0]?.job.mediaTime < oldest || presentationQueue[1]?.job.mediaTime <= due - 0.017) {
         const expired = presentationQueue.shift();
         closeFrame(expired.job, expired.result);
         stats.staleDrops++;
@@ -463,7 +479,7 @@ function schedulePresentation() {
 }
 
 function present(job, { pixels, compressed = false, decodedFrame, nativeMs, queueMs = 0, wireBytes, error,
-    history, reference, detail = 0, received = performance.now() }, buffered = false) {
+    history, reference, qp, detail = 0, received = performance.now() }, buffered = false) {
   if (job.generation !== generation) return;
   if (lastShown && job.id < lastShown.id) {
     stats.staleDrops++;
@@ -528,7 +544,7 @@ function present(job, { pixels, compressed = false, decodedFrame, nativeMs, queu
   if (compare && lastShown?.detail !== detail) {
     processedLabel.textContent = detail === 2 ? "DLSS + Strong Detail" : detail === 1 ? "DLSS + Detail" : "DLSS";
   }
-  lastShown = { id: job.id, wall: performance.now(), media: job.mediaTime, still: job.still, history, detail,
+  lastShown = { id: job.id, wall: performance.now(), media: job.mediaTime, still: job.still, history, detail, qp,
     interframe: reference !== undefined };
   zoom.hidden = !job.still;
   if (!job.still && overlay.classList.contains("dlss-zoom")) setZoom(false);
@@ -576,10 +592,12 @@ async function capture(meta, still) {
     if (previousCaptureDropped && session?.ready) stats.busyDrops++;
     previousCaptureDropped = true;
     stats.eligible++;
-    // Some decoders retain the first keyframe until the next packet. Prime the stream
-    // before any output arrives, while a lossless helper still starts with one request.
-    const limit = session?.streaming ? session.inFlightLimit :
-      session?.warmedOutput === output ? Math.min(2, session.inFlightLimit) : 1;
+    // NGX and the encoder initialize on the first request for an output.
+    const limit = session?.warmedOutput !== output ? 1 :
+      session.streaming ? session.inFlightLimit : Math.min(2, session.inFlightLimit);
+    if (session?.ready && session.warmedOutput !== output && !lastShown) {
+      status = "Preparing DLSS. Showing the original.";
+    }
     const captureLimit = session?.streaming ? 2 : 1;
     if (copying >= captureLimit || pending.size >= limit || [...pending.values()].some(job => job.output !== output)) return;
     lastCaptureTime = meta.mediaTime;
@@ -612,13 +630,13 @@ async function capture(meta, still) {
       return;
     }
     const current = session;
-    const pixels = new ArrayBuffer(inputBytes);
+    const pixels = current.captureBuffers?.pop() ?? new ArrayBuffer(inputBytes);
     job = { id: ++nextFrameId, generation, started, mediaTime: meta.mediaTime, still, output };
     copying++;
     pending.set(job.id, job);
     await source.copyTo(pixels, { layout });
     if (session !== current || !pending.has(job.id)) return;
-    if (generation !== job.generation || performance.now() - started > 42) {
+    if (generation !== job.generation || (!still && performance.now() - started > 42)) {
       pending.delete(job.id);
       stats.staleDrops++;
       return;
@@ -632,11 +650,17 @@ async function capture(meta, still) {
       payload.history = { generation: historyGeneration, time: Math.max(0, Math.round(job.mediaTime * 1000000)) };
     }
     if (!still && output === "2160p" && current.streaming && current.interframe) {
-      payload.stream = { epoch: job.generation, key: current.forceKey === true };
+      payload.stream = { epoch: job.generation, key: current.forceKey === true, highFidelity: slowSource };
+    }
+    // A Blob snapshots the bytes and travels across the extension iframe by handle.
+    // Capture can reuse the backing memory as soon as that snapshot exists.
+    if (current.blobUpload) {
+      payload.pixels = new Blob([pixels]);
+      if (current.captureBuffers.length < 2) current.captureBuffers.push(pixels);
     }
     record(stats.capture, performance.now() - started);
     job.sent = performance.now();
-    current.channel.postMessage(payload, [pixels]);
+    current.channel.postMessage(payload, current.blobUpload ? [] : [pixels]);
     stats.submitted++;
     stats.peakInFlight = Math.max(stats.peakInFlight, pending.size);
   } catch (error) {
