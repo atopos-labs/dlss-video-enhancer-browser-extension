@@ -1,0 +1,11 @@
+<!doctype html><meta charset="utf-8"><title>Local 1080p test</title>
+<div id="movie_player" style="position:relative;width:min(960px,100%);background:#000">
+<div class="html5-video-container"><video class="html5-main-video" controls muted loop autoplay style="width:100%;display:block"></video></div></div>
+<script>
+const sources = new Map([
+  ["?foreign", "http://127.0.0.1:18766/local-test.mp4"],
+  ["?24", "/local-24fps.mp4"],
+  ["?60", "/local-60fps.mp4"]
+]);
+document.querySelector("video").src = sources.get(location.search) ?? "/local-test.mp4";
+</script>

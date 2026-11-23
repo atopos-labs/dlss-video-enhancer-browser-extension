@@ -1,0 +1,87 @@
+let connected = false;
+
+window.addEventListener("message", event => {
+  if (connected || event.source !== parent || event.data?.type !== "dlss-connect" ||
+      !["https://www.youtube.com", "http://127.0.0.1:18765"].includes(event.origin) ||
+      event.ports.length !== 1) return;
+  const { token, port, avc, inFlightLimit } = event.data;
+  if (!/^[a-f0-9]{64}$/.test(token) || !Number.isInteger(port) || port < 1 || port > 65535) return;
+  connected = true;
+  const channel = event.ports[0];
+  const url = "http://127.0.0.1:" + port + "/frame";
+  let inFlight = 0;
+  let initializedOutput;
+  let streaming = avc === true;
+  channel.onmessage = async ({ data: { id, pixels, still, layout, matrix, range, output, disableAvc, history, stream, detail } }) => {
+    if (disableAvc) { streaming = false; return; }
+    if (!Number.isSafeInteger(id)) return;
+    if (inFlight >= (streaming ? inFlightLimit : 2)) { channel.postMessage({ id, dropped: true }); return; }
+    if (!(pixels instanceof ArrayBuffer) || pixels.byteLength !== inputBytes) {
+      channel.postMessage({ id, error: "Invalid input frame." });
+      return;
+    }
+    const profile = outputProfiles.get(output);
+    if (!profile) {
+      channel.postMessage({ id, error: "Unknown DLSS output resolution." });
+      return;
+    }
+    inFlight++;
+    const useAvc = streaming && !still;
+    try {
+      const query = new URLSearchParams({ id, layout, matrix, range, output, packing: useAvc ? (stream ? "avc-p" : "avc") : "lz4" });
+      if (detail) query.set("detail", String(detail));
+      if (useAvc && stream) {
+        query.set("epoch", stream.epoch);
+        if (stream.key) query.set("key", "1");
+      }
+      if (history) {
+        query.set("temporal", "1");
+        query.set("generation", history.generation);
+        query.set("time", history.time);
+      }
+      const response = await fetch(url + "?" + query, {
+        method: "POST",
+        headers: { Authorization: "Bearer " + token, "Content-Type": "application/octet-stream" },
+        body: pixels,
+        credentials: "omit",
+        cache: "no-store",
+        redirect: "error",
+        signal: AbortSignal.timeout(output === initializedOutput ? 4000 : 12000)
+      });
+      if (response.status === 429) { channel.postMessage({ id, dropped: true }); return; }
+      if (!response.ok) {
+        throw new Error(response.status === 503 ? (await response.text()).slice(0, 200) :
+          "Local frame transport returned HTTP " + response.status);
+      }
+      const wire = await response.arrayBuffer();
+      const expected = profile.width * profile.height * 3 / 2;
+      const type = response.headers.get("Content-Type");
+      const avcPacket = type === "video/h264";
+      const compressed = type === "application/vnd.dlss.nv12-lz4";
+      let reference;
+      if (stream && avcPacket) {
+        const header = response.headers.get("X-DLSS-Reference");
+        reference = Number(header);
+        if (header === null || !Number.isSafeInteger(reference) || reference < 0 || reference >= id) {
+          throw new Error("Invalid H.264 frame reference.");
+        }
+      }
+      if (!wire.byteLength || (avcPacket || compressed ? wire.byteLength >= expected : wire.byteLength !== expected)) {
+        throw new Error("Unexpected DLSS frame size. Rebuild the native helper for this extension version.");
+      }
+      if (useAvc && !avcPacket) streaming = false;
+      initializedOutput = output;
+      const timing = response.headers.get("Server-Timing") ?? "";
+      const nativeMs = Number(/dlss;dur=([\d.]+)/.exec(timing)?.[1]);
+      const queueMs = Number(/gpuqueue;dur=([\d.]+)/.exec(timing)?.[1] ?? 0);
+      channel.postMessage({ id, pixels: wire, avcPacket, compressed, nativeMs, queueMs, wireBytes: wire.byteLength,
+        history: response.headers.get("X-DLSS-History"), reference, detail: detailLevel(Number(response.headers.get("X-DLSS-Detail"))) }, [wire]);
+    } catch (error) {
+      channel.postMessage({ id, error: error.name === "TimeoutError" ?
+        "Local frame transport timed out. Showing the original." : error.message });
+    } finally {
+      inFlight--;
+    }
+  };
+  channel.postMessage({ ready: true });
+});

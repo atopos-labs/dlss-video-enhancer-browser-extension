@@ -1,0 +1,59 @@
+const toggle = document.querySelector("#enable");
+const outputSelect = document.querySelector("#output");
+const compare = document.querySelector("#compare");
+const temporal = document.querySelector("#temporal");
+const detail = document.querySelector("#detail");
+const status = document.querySelector("#status");
+const timing = document.querySelector("#timing");
+const history = document.querySelector("#history");
+const settings = await chrome.storage.local.get({ enabled: false, output: defaultOutput, compare: false, temporal: false, detailBoost: false });
+for (const [value, { label }] of outputProfiles) outputSelect.add(new Option(label, value));
+outputSelect.value = outputProfiles.has(settings.output) ? settings.output : defaultOutput;
+outputSelect.disabled = false;
+toggle.checked = settings.enabled;
+toggle.disabled = false;
+compare.checked = settings.compare;
+compare.disabled = false;
+compare.addEventListener("change", () => chrome.storage.local.set({ compare: compare.checked }));
+temporal.checked = settings.temporal;
+temporal.disabled = false;
+temporal.addEventListener("change", () => chrome.storage.local.set({ temporal: temporal.checked }));
+detail.value = String(detailLevel(settings.detailBoost));
+detail.disabled = false;
+detail.addEventListener("change", () => chrome.storage.local.set({ detailBoost: Number(detail.value) }));
+toggle.addEventListener("change", () => chrome.storage.local.set({ enabled: toggle.checked }));
+outputSelect.addEventListener("change", () => chrome.storage.local.set({ output: outputSelect.value }));
+
+const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+async function refresh() {
+  try {
+    const report = await chrome.tabs.sendMessage(tab.id, { type: "dlss-status" });
+    const detailUnavailable = report.detailBoost > report.maxDetailLevel;
+    status.textContent = detailUnavailable ? "Update the helper for this Detail boost setting." :
+      report.compare && report.playing && report.waitingForTiming ?
+        "Showing the original. Pause to compare a DLSS frame." : report.status;
+    timing.hidden = !report.playing || !report.transportMs || !report.nativeMs;
+    if (!timing.hidden) {
+      const fps = report.sourceFps ? `${report.recentFps.toFixed(1)} of ${report.sourceFps.toFixed(1)} FPS displayed` :
+        `${report.recentFps.toFixed(1)} FPS displayed`;
+      timing.textContent = fps + " · " +
+        (report.streaming ? "Hardware stream · " : "") + "Transfer " +
+        Math.round(report.transportMs.median) + " ms · Helper " + Math.round(report.nativeMs.median) + " ms" +
+        (report.mediaClockLagMs ? " · Picture lag " + Math.round(report.mediaClockLagMs.median) + " ms" : "");
+    }
+    history.hidden = !report.temporal || report.status === "Disabled";
+    if (!history.hidden) {
+      history.textContent = report.temporalSupported === false ? "Update the helper to use temporal DLSS." :
+        report.playing && report.historyFrames ? report.historyFrames + " shown with history · " +
+          report.historyResets + " resets shown" : report.playing ? "Waiting for continuous frames." :
+          report.shownHistory === "reused" ? "This still used frame history." :
+          report.shownHistory === "reset" ? "This still used a single frame." : "Frame history builds during playback.";
+    }
+  } catch {
+    status.textContent = "Open a YouTube watch page to use DLSS.";
+    timing.hidden = true;
+    history.hidden = true;
+  }
+}
+refresh();
+setInterval(refresh, 500);

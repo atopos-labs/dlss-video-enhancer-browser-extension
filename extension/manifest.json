@@ -1,0 +1,50 @@
+{
+  "manifest_version": 3,
+  "name": "DLSS for YouTube",
+  "version": "0.11.0",
+  "permissions": [
+    "storage",
+    "nativeMessaging"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.youtube.com/*",
+        "http://127.0.0.1/tools/local.html*"
+      ],
+      "js": [
+        "format.js",
+        "lz4.js",
+        "stream-decoder.js",
+        "probe.js",
+        "player.js"
+      ],
+      "css": [
+        "compare.css"
+      ]
+    }
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html"
+  },
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "bridge.html"
+      ],
+      "matches": [
+        "https://www.youtube.com/*",
+        "http://127.0.0.1/*"
+      ]
+    }
+  ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'; connect-src http://127.0.0.1:*"
+  }
+}

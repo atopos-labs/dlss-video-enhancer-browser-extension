@@ -1,0 +1,772 @@
+
+const maxFrameAge = 85;
+const maxPictureGap = 150;
+const maxWarmupGap = 110;
+const minWarmupFrames = 6;
+const minWarmupTime = 250;
+const fallbackCooldown = 1800;
+const rateWindow = 5000;
+const initialStreamDelay = 95;
+const minStreamDelay = 42;
+const slowStreamDelayLimit = 75;
+const streamQueueLimit = 8;
+const timingFallbackStatus = "Showing the original while DLSS catches up.";
+const localFixture = location.origin === "http://127.0.0.1:18765" && location.pathname === "/tools/local.html";
+const lumaBytes = inputWidth * inputHeight;
+const chromaPlaneBytes = lumaBytes / 4;
+const planeLayouts = {
+  NV12: [{ offset: 0, stride: inputWidth }, { offset: lumaBytes, stride: inputWidth }],
+  I420: [{ offset: 0, stride: inputWidth }, { offset: lumaBytes, stride: inputWidth / 2 },
+    { offset: lumaBytes + chromaPlaneBytes, stride: inputWidth / 2 }]
+};
+let output = defaultOutput;
+const overlay = document.createElement("div");
+overlay.className = "dlss-overlay";
+overlay.hidden = true;
+const original = document.createElement("canvas");
+original.width = inputWidth;
+original.height = inputHeight;
+original.hidden = true;
+const originalDisplay = original.getContext("2d", { alpha: false });
+const canvas = document.createElement("canvas");
+canvas.width = outputProfiles.get(output).width;
+canvas.height = outputProfiles.get(output).height;
+const display = canvas.getContext("2d", { alpha: false });
+const processedLayer = document.createElement("div");
+processedLayer.className = "dlss-processed";
+processedLayer.append(canvas);
+const comparison = document.createElement("div");
+comparison.className = "dlss-compare";
+comparison.hidden = true;
+const handle = document.createElement("div");
+handle.className = "dlss-compare-handle";
+handle.tabIndex = 0;
+handle.setAttribute("role", "slider");
+handle.setAttribute("aria-label", "Original and DLSS comparison divider");
+handle.setAttribute("aria-valuemin", "0");
+handle.setAttribute("aria-valuemax", "100");
+handle.textContent = "‹ ›";
+for (const text of ["Original", "DLSS"]) {
+  const label = document.createElement("span");
+  label.className = "dlss-compare-label";
+  label.textContent = text;
+  comparison.append(label);
+}
+const processedLabel = comparison.lastElementChild;
+comparison.append(handle);
+const zoom = document.createElement("button");
+zoom.type = "button";
+zoom.className = "dlss-compare-zoom";
+zoom.hidden = true;
+zoom.textContent = "2× zoom";
+zoom.setAttribute("aria-pressed", "false");
+comparison.append(zoom);
+overlay.append(original, processedLayer, comparison);
+
+function setZoom(value) {
+  overlay.classList.toggle("dlss-zoom", value);
+  zoom.setAttribute("aria-pressed", String(value));
+}
+
+zoom.addEventListener("click", event => {
+  event.stopPropagation();
+  setZoom(!overlay.classList.contains("dlss-zoom"));
+});
+zoom.addEventListener("dblclick", event => event.stopPropagation());
+
+let split = 50;
+function setSplit(value) {
+  split = Math.round(Math.max(0, Math.min(100, value)));
+  overlay.style.setProperty("--dlss-split", split + "%");
+  handle.setAttribute("aria-valuenow", split);
+  handle.setAttribute("aria-valuetext", split + "% original, " + (100 - split) + "% DLSS");
+}
+
+function dragSplit(event) {
+  const rect = overlay.getBoundingClientRect();
+  if (rect.width) setSplit((event.clientX - rect.left) / rect.width * 100);
+}
+
+setSplit(split);
+handle.addEventListener("pointerdown", event => {
+  if (event.button !== 0) return;
+  event.preventDefault();
+  event.stopPropagation();
+  handle.focus({ preventScroll: true });
+  handle.setPointerCapture(event.pointerId);
+  dragSplit(event);
+});
+handle.addEventListener("pointermove", event => {
+  if (handle.hasPointerCapture(event.pointerId)) dragSplit(event);
+});
+handle.addEventListener("click", event => event.stopPropagation());
+handle.addEventListener("dblclick", event => event.stopPropagation());
+handle.addEventListener("keydown", event => {
+  const positions = { ArrowLeft: split - 2, ArrowRight: split + 2, Home: 0, End: 100 };
+  if (!Object.hasOwn(positions, event.key)) return;
+  event.preventDefault();
+  event.stopPropagation();
+  setSplit(positions[event.key]);
+});
+
+let enabled = false;
+let compare = false;
+let temporal = false;
+let detailBoost = 0;
+let video;
+let key;
+let callback;
+let watcher;
+let session;
+const pending = new Map();
+const presentationQueue = [];
+let presentationTick;
+let streamDelay = initialStreamDelay;
+const arrivalLags = [];
+let delaySamples = 0;
+const sourceIntervals = [];
+let previousSourceFrame;
+let nextFrameId = 0;
+let copying = 0;
+let generation = 0;
+let historyGeneration = 0;
+let lastCaptureTime = -Infinity;
+let previousCaptureDropped = false;
+let lastShown;
+let lastTimelyFrame = 0;
+let warmupStarted = 0;
+let timelyStreak = 0;
+let resumeAfter = 0;
+let blocked = false;
+let retryAfter = 0;
+let status = "Disabled";
+let streamFailure;
+let stats;
+const mediaEvents = ["seeking", "seeked", "loadstart", "emptied", "resize", "encrypted", "pause", "play", "waiting", "ratechange"];
+
+function clearStats() {
+  stats = { since: performance.now(), eligible: 0, submitted: 0, busyDrops: 0, staleDrops: 0,
+    helperDrops: 0, peakInFlight: 0, timely: 0, delivered: 0, presentationTimes: [], historyFrames: 0, historyResets: 0,
+    latency: [], sync: [], native: [], capture: [], transport: [], helperQueue: [], draw: [], wireMiB: [] };
+}
+clearStats();
+
+function summary(values) {
+  if (!values.length) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  return { samples: sorted.length, median: sorted[Math.floor(sorted.length / 2)],
+    p95: sorted[Math.ceil(sorted.length * 0.95) - 1] };
+}
+
+function record(values, value) {
+  if (!Number.isFinite(value)) return;
+  if (values.length === 300) values.shift();
+  values.push(Math.round(value * 10) / 10);
+}
+
+function trimPresentationTimes(now) {
+  while (stats.presentationTimes.length && now - stats.presentationTimes[0] > rateWindow) {
+    stats.presentationTimes.shift();
+  }
+}
+
+function metrics() {
+  const now = performance.now();
+  trimPresentationTimes(now);
+  const seconds = (now - stats.since) / 1000;
+  const sourceFps = sourceIntervals.length >= 6 ? 1000 / summary(sourceIntervals).median : null;
+  return {
+    status, output, compare, seconds, eligible: stats.eligible, submitted: stats.submitted, busyDrops: stats.busyDrops,
+    staleDrops: stats.staleDrops, timely: stats.timely, delivered: stats.delivered,
+    waitingForTiming: status === timingFallbackStatus, streaming: session?.streaming === true,
+    interframe: lastShown?.interframe === true, streamFailure,
+    temporal, temporalSupported: session?.temporal, shownHistory: lastShown?.history,
+    detailBoost, maxDetailLevel: session?.maxDetailLevel, shownDetail: lastShown?.detail || 0,
+    historyFrames: stats.historyFrames, historyResets: stats.historyResets,
+    helperDrops: stats.helperDrops, peakInFlight: stats.peakInFlight,
+    deliveredFps: stats.delivered / seconds,
+    recentFps: stats.presentationTimes.length / Math.min(rateWindow / 1000, Math.max(seconds, 1)),
+    sourceFps, streamDelayMs: session?.streaming ? Math.round(streamDelay) : null,
+    playing: Boolean(video && !video.paused && !video.seeking && !document.hidden),
+    latencyMs: summary(stats.latency), mediaClockLagMs: summary(stats.sync),
+    nativeMs: summary(stats.native), captureMs: summary(stats.capture),
+    transportMs: summary(stats.transport), helperQueueMs: summary(stats.helperQueue),
+    drawMs: summary(stats.draw), wireMiB: summary(stats.wireMiB)
+  };
+}
+
+function resetWarmup() {
+  lastTimelyFrame = 0;
+  warmupStarted = 0;
+  timelyStreak = 0;
+}
+
+function restore() {
+  overlay.hidden = true;
+  lastShown = undefined;
+  resetWarmup();
+  if (status === "DLSS Super Resolution active") status = "Showing the original.";
+}
+
+function displayedFrameExpired(now) {
+  return lastShown && ((!lastShown.still && now - lastShown.wall > maxPictureGap) ||
+    (video.currentTime - lastShown.media) * 1000 > maxPictureGap);
+}
+
+function fallBackForTiming(now) {
+  if (lastShown && !session?.streaming) resumeAfter = now + fallbackCooldown;
+  restore();
+  status = timingFallbackStatus;
+}
+
+function readyToPresent(now) {
+  if (displayedFrameExpired(now)) fallBackForTiming(now);
+  if (lastShown) return true;
+  if (now < resumeAfter) return false;
+  if (!timelyStreak || now - lastTimelyFrame > maxWarmupGap) {
+    warmupStarted = now;
+    timelyStreak = 0;
+  }
+  lastTimelyFrame = now;
+  timelyStreak++;
+  if (timelyStreak >= minWarmupFrames && now - warmupStarted >= minWarmupTime) return true;
+  status = timingFallbackStatus;
+  return false;
+}
+
+function stopSession() {
+  const previous = session;
+  session = undefined;
+  clearPresentationQueue();
+  for (const job of pending.values()) job.original?.close();
+  pending.clear();
+  if (!previous) return;
+  clearTimeout(previous.timeout);
+  previous.decoder?.close();
+  previous.channel?.close();
+  previous.frame?.remove();
+  previous.control.disconnect();
+}
+
+function reset(event) {
+  restore();
+  if (event?.type === "play") setZoom(false);
+  clearPresentationQueue();
+  sourceIntervals.length = 0;
+  previousSourceFrame = undefined;
+  resumeAfter = 0;
+  if (session?.decoder) {
+    for (const id of session.decoder.close()) {
+      pending.get(id)?.original?.close();
+      pending.delete(id);
+    }
+    session.decoder = undefined;
+    session.forceKey = false;
+  }
+  for (const job of pending.values()) {
+    job.original?.close();
+    job.original = undefined;
+  }
+  generation++;
+  if (event?.type !== "pause" && event?.type !== "play") historyGeneration++;
+  lastCaptureTime = -Infinity;
+  previousCaptureDropped = false;
+  if (["loadstart", "emptied", "resize"].includes(event?.type)) {
+    blocked = false;
+    retryAfter = 0;
+  }
+  if (event?.type === "encrypted") {
+    blocked = true;
+    status = "Protected video. Showing the original.";
+    stopSession();
+  }
+}
+
+function fail(message) {
+  restore();
+  stopSession();
+  status = message;
+  retryAfter = performance.now() + 5000;
+}
+
+function startSession() {
+  const control = chrome.runtime.connect({ name: "dlss-player" });
+  const current = { control };
+  session = current;
+  status = "Starting the DLSS helper…";
+  current.timeout = setTimeout(() => fail("Local transport did not start. Showing the original."), 5000);
+  control.onDisconnect.addListener(() => {
+    if (session === current) fail("Helper connection closed. Showing the original.");
+  });
+  control.onMessage.addListener(({ port, token, error, inFlightLimit, streamingInFlightLimit, avc, avcInter, temporal, detail, strongDetail }) => {
+    if (session !== current) return;
+    if (error) { fail(error); return; }
+    if (current.frame || !Number.isInteger(port) || !/^[a-f0-9]{64}$/.test(token)) return;
+    current.streaming = avc === true && typeof VideoDecoder !== "undefined";
+    current.interframe = avcInter === true;
+    current.temporal = temporal === true;
+    current.maxDetailLevel = strongDetail === true ? 2 : detail === true ? 1 : 0;
+    const limit = current.streaming ? streamingInFlightLimit ?? inFlightLimit : inFlightLimit;
+    current.inFlightLimit = Math.max(1, Math.min(6, Number(limit) || 1));
+    const frame = document.createElement("iframe");
+    const origin = chrome.runtime.getURL("").slice(0, -1);
+    current.frame = frame;
+    frame.hidden = true;
+    frame.src = chrome.runtime.getURL("bridge.html");
+    frame.addEventListener("load", () => {
+      if (session !== current) return;
+      const channel = new MessageChannel();
+      current.channel = channel.port1;
+      current.channel.onmessage = ({ data }) => {
+        if (session !== current) return;
+        if (data.ready) {
+          clearTimeout(current.timeout);
+          current.ready = true;
+          status = "Waiting for a processed frame…";
+        } else {
+          receive(data);
+        }
+      };
+      frame.contentWindow.postMessage({ type: "dlss-connect", port, token, avc: current.streaming,
+        inFlightLimit: current.inFlightLimit }, origin, [channel.port2]);
+    }, { once: true });
+    document.documentElement.append(frame);
+  });
+}
+
+function place() {
+  if (!video?.parentElement || !video.isConnected) return false;
+  if (document.fullscreenElement && !document.fullscreenElement.contains(overlay)) return false;
+  const rect = video.getBoundingClientRect();
+  const style = getComputedStyle(video);
+  if (!rect.width || !rect.height || style.visibility !== "visible") return false;
+  const offset = overlay.offsetParent;
+  if (!offset) return false;
+  const parent = offset.getBoundingClientRect();
+  overlay.style.left = (rect.left - parent.left - offset.clientLeft + offset.scrollLeft) + "px";
+  overlay.style.top = (rect.top - parent.top - offset.clientTop + offset.scrollTop) + "px";
+  overlay.style.width = rect.width + "px";
+  overlay.style.height = rect.height + "px";
+  canvas.style.objectFit = original.style.objectFit = style.objectFit;
+  canvas.style.objectPosition = original.style.objectPosition = style.objectPosition;
+  return true;
+}
+
+function receive(result) {
+  const job = pending.get(result.id);
+  if (!job) { result.decodedFrame?.close(); return; }
+  if (result.avcPacket) {
+    const interframe = result.reference !== undefined;
+    if (job.generation !== generation || !session?.streaming || (interframe && !session.interframe)) {
+      pending.delete(job.id);
+      job.original?.close();
+      return;
+    }
+    const current = session;
+    if (!current.decoder) {
+      const fallback = (reason, ids) => {
+        current.decoder = undefined;
+        if (interframe) current.interframe = false;
+        else {
+          current.streaming = false;
+          current.channel.postMessage({ disableAvc: true });
+        }
+        for (const id of ids) receive({ id, dropped: true, streamFailure: reason });
+      };
+      current.decoder = interframe ? new InterframeDecoder(receive, fallback, () => { current.forceKey = true; }) :
+        new StreamDecoder(receive, fallback);
+    }
+    if (result.reference === 0) current.forceKey = false;
+    current.decoder.decode(result, job.output);
+    return;
+  }
+  pending.delete(job.id);
+  if (result.streamFailure && job.generation === generation) streamFailure = result.streamFailure;
+  if (result.pixels || result.decodedFrame) {
+    session.warmedOutput = job.output;
+    if (!job.still) session.streaming = Boolean(result.decodedFrame);
+  }
+  if (result.dropped) {
+    if (job.generation === generation) {
+      if (result.dependency) stats.staleDrops++;
+      else stats.helperDrops++;
+    }
+    job.original?.close();
+    return;
+  }
+  if (result.decodedFrame && !job.still && job.generation === generation &&
+      enabled && video && !video.paused && !video.seeking && !document.hidden) {
+    result.received = performance.now();
+    updateStreamDelay((video.currentTime - job.mediaTime) * 1000);
+    presentationQueue.push({ job, result });
+    presentationQueue.sort((a, b) => a.job.mediaTime - b.job.mediaTime);
+    if (presentationQueue.length > streamQueueLimit) {
+      const discarded = presentationQueue.shift();
+      closeFrame(discarded.job, discarded.result);
+      stats.staleDrops++;
+    }
+    schedulePresentation();
+    return;
+  }
+  try { present(job, result); }
+  finally { closeFrame(job, result); }
+}
+
+function closeFrame(job, result) {
+  job.original?.close();
+  result.decodedFrame?.close();
+}
+
+function clearPresentationQueue() {
+  cancelAnimationFrame(presentationTick);
+  presentationTick = undefined;
+  for (const { job, result } of presentationQueue.splice(0)) closeFrame(job, result);
+  arrivalLags.length = 0;
+  delaySamples = 0;
+  streamDelay = initialStreamDelay;
+}
+
+function updateStreamDelay(lag) {
+  if (lag < -20 || lag > 250) return;
+  arrivalLags.push(lag);
+  if (arrivalLags.length > 32) arrivalLags.shift();
+  if (++delaySamples % 8 || arrivalLags.length < 8) return;
+  const sorted = [...arrivalLags].sort((a, b) => a - b);
+  const slowSource = sourceIntervals.length >= 8 && summary(sourceIntervals).median >= 32;
+  const limit = slowSource ? slowStreamDelayLimit : initialStreamDelay;
+  const target = Math.max(minStreamDelay, Math.min(limit, sorted[Math.ceil(sorted.length * 0.9) - 1] + 7));
+  // Give a slow burst room quickly, then lower the delay gradually to preserve cadence.
+  streamDelay += Math.max(-5, Math.min(15, target - streamDelay));
+}
+
+function schedulePresentation() {
+  if (presentationTick !== undefined) return;
+  presentationTick = requestAnimationFrame(now => {
+    presentationTick = undefined;
+    if (!video || !presentationQueue.length) return;
+    const due = video.currentTime - streamDelay / 1000;
+    if (lastShown || (presentationQueue.length >= 2 && now >= resumeAfter)) {
+      const oldest = video.currentTime - maxPictureGap / 1000;
+      while (presentationQueue[0]?.job.mediaTime < oldest) {
+        const expired = presentationQueue.shift();
+        closeFrame(expired.job, expired.result);
+        stats.staleDrops++;
+      }
+      const next = presentationQueue[0]?.job.mediaTime <= due && presentationQueue.shift();
+      if (next) {
+        try { present(next.job, next.result, true); }
+        finally { closeFrame(next.job, next.result); }
+      }
+    }
+    if (presentationQueue.length) schedulePresentation();
+  });
+}
+
+function present(job, { pixels, compressed = false, decodedFrame, nativeMs, queueMs = 0, wireBytes, error,
+    history, reference, detail = 0, received = performance.now() }, buffered = false) {
+  if (job.generation !== generation) return;
+  if (lastShown && job.id < lastShown.id) {
+    stats.staleDrops++;
+    return;
+  }
+  if (error) { fail(error); return; }
+  if (!enabled || video.seeking || video.paused !== job.still || document.hidden ||
+      video.closest("#movie_player")?.matches(".ad-showing, .ad-interrupting") ||
+      video.videoWidth !== inputWidth || video.videoHeight !== inputHeight || video.mediaKeys) {
+    stats.staleDrops++;
+    return;
+  }
+  const latency = received - job.started;
+  const lag = (video.currentTime - job.mediaTime) * 1000;
+  record(stats.native, nativeMs);
+  record(stats.helperQueue, queueMs);
+  record(stats.transport, received - job.sent - nativeMs - queueMs);
+  record(stats.wireMiB, wireBytes / 1048576);
+  const tooLate = buffered ? lag > maxPictureGap : ((!job.still && latency > maxFrameAge) || lag > maxFrameAge);
+  if (tooLate || lag < -40) {
+    stats.staleDrops++;
+    // A late result doesn't invalidate the picture already on screen.
+    const now = performance.now();
+    if (displayedFrameExpired(now)) {
+      fallBackForTiming(now);
+    } else if (!lastShown) {
+      if (received - lastTimelyFrame > maxWarmupGap) resetWarmup();
+      status = timingFallbackStatus;
+    }
+    return;
+  }
+  const { width, height } = outputProfiles.get(output);
+  const expected = width * height * 3 / 2;
+  if (decodedFrame ? decodedFrame.displayWidth !== width || decodedFrame.displayHeight !== height :
+    !(pixels instanceof ArrayBuffer) || (!compressed && pixels.byteLength !== expected)) {
+    fail("Invalid DLSS frame. Showing the original.");
+    return;
+  }
+  stats.timely++;
+  if (!job.still && !buffered && !readyToPresent(received)) return;
+  const drawStarted = performance.now();
+  try {
+    if (compressed) pixels = decodeLz4(pixels, expected);
+    const processed = decodedFrame ?? new VideoFrame(pixels, {
+      format: "NV12", codedWidth: width, codedHeight: height,
+      timestamp: Math.round(job.mediaTime * 1000000), transfer: [pixels],
+      colorSpace: { primaries: "bt709", transfer: "bt709", matrix: "bt709", fullRange: false }
+    });
+    try {
+      if (compare) originalDisplay.drawImage(job.original, 0, 0, inputWidth, inputHeight);
+      display.drawImage(processed, 0, 0);
+    }
+    finally { if (!decodedFrame) processed.close(); }
+  } catch (error) {
+    fail(error.message);
+    return;
+  }
+  if (overlay.hidden) {
+    overlay.hidden = false;
+    if (!place()) { restore(); return; }
+  }
+  if (compare && lastShown?.detail !== detail) {
+    processedLabel.textContent = detail === 2 ? "DLSS + Strong Detail" : detail === 1 ? "DLSS + Detail" : "DLSS";
+  }
+  lastShown = { id: job.id, wall: performance.now(), media: job.mediaTime, still: job.still, history, detail,
+    interframe: reference !== undefined };
+  zoom.hidden = !job.still;
+  if (!job.still && overlay.classList.contains("dlss-zoom")) setZoom(false);
+  stats.delivered++;
+  if (history === "reused") stats.historyFrames++;
+  if (history === "reset") stats.historyResets++;
+  if (!job.still) {
+    trimPresentationTimes(lastShown.wall);
+    stats.presentationTimes.push(lastShown.wall);
+  }
+  record(stats.latency, lastShown.wall - job.started);
+  record(stats.sync, (video.currentTime - job.mediaTime) * 1000);
+  record(stats.draw, lastShown.wall - drawStarted);
+  status = "DLSS Super Resolution active";
+}
+
+function frame(_, meta) {
+  callback = video.requestVideoFrameCallback(frame);
+  if (video.paused || video.seeking) return;
+  if (previousSourceFrame && meta.presentedFrames > previousSourceFrame.presentedFrames) {
+    const interval = 1000 * (meta.mediaTime - previousSourceFrame.mediaTime) /
+      (meta.presentedFrames - previousSourceFrame.presentedFrames);
+    if (interval >= 6 && interval <= 250) {
+      if (sourceIntervals.length === 48) sourceIntervals.shift();
+      sourceIntervals.push(interval);
+    }
+  }
+  previousSourceFrame = meta;
+  capture(meta, false);
+}
+
+async function capture(meta, still) {
+  if (!enabled || blocked || video.seeking || document.hidden) return;
+  const player = video.closest("#movie_player");
+  if (!player || player.matches(".ad-showing, .ad-interrupting") || video.mediaKeys ||
+      meta.width !== inputWidth || meta.height !== inputHeight || video.playbackRate !== 1) {
+    status = video.mediaKeys ? "Protected video. Showing the original." : "Waiting for 1080p SDR at normal speed.";
+    restore();
+    return;
+  }
+
+  if (!still) {
+    const rate = session?.streaming ? 60 : 30;
+    if (meta.mediaTime - lastCaptureTime < 1 / rate - 0.002) return;
+    if (previousCaptureDropped && session?.ready) stats.busyDrops++;
+    previousCaptureDropped = true;
+    stats.eligible++;
+    // Some decoders retain the first keyframe until the next packet. Prime the stream
+    // before any output arrives, while a lossless helper still starts with one request.
+    const limit = session?.streaming ? session.inFlightLimit :
+      session?.warmedOutput === output ? Math.min(2, session.inFlightLimit) : 1;
+    const captureLimit = session?.streaming ? 2 : 1;
+    if (copying >= captureLimit || pending.size >= limit || [...pending.values()].some(job => job.output !== output)) return;
+    lastCaptureTime = meta.mediaTime;
+    previousCaptureDropped = false;
+  }
+
+  const started = performance.now();
+  let source;
+  let job;
+  try {
+    source = new VideoFrame(video, { timestamp: Math.round(meta.mediaTime * 1000000) });
+    const { transfer, matrix, fullRange, primaries } = source.colorSpace;
+    if (["pq", "hlg"].includes(transfer) || primaries === "bt2020") {
+      status = "HDR video. Showing the original.";
+      blocked = true;
+      reset();
+      stopSession();
+      return;
+    }
+    const layout = planeLayouts[source.format];
+    if (!layout || ![null, "bt709", "smpte170m", "bt470bg"].includes(matrix)) {
+      status = "Unsupported SDR pixel format: " + source.format + ". Showing the original.";
+      blocked = true;
+      reset();
+      stopSession();
+      return;
+    }
+    if (!session?.ready) {
+      if (!session && started >= retryAfter) startSession();
+      return;
+    }
+    const current = session;
+    const pixels = new ArrayBuffer(inputBytes);
+    job = { id: ++nextFrameId, generation, started, mediaTime: meta.mediaTime, still, output };
+    copying++;
+    pending.set(job.id, job);
+    await source.copyTo(pixels, { layout });
+    if (session !== current || !pending.has(job.id)) return;
+    if (generation !== job.generation || performance.now() - started > 42) {
+      pending.delete(job.id);
+      stats.staleDrops++;
+      return;
+    }
+    if (compare) job.original = source.clone();
+    const payload = { id: job.id, pixels, still, layout: source.format.toLowerCase(),
+      matrix: matrix === "smpte170m" || matrix === "bt470bg" ? "601" : "709",
+      range: fullRange ? "full" : "limited", output };
+    if (detailBoost && current.maxDetailLevel) payload.detail = Math.min(detailBoost, current.maxDetailLevel);
+    if (temporal && current.temporal) {
+      payload.history = { generation: historyGeneration, time: Math.max(0, Math.round(job.mediaTime * 1000000)) };
+    }
+    if (!still && output === "2160p" && current.streaming && current.interframe) {
+      payload.stream = { epoch: job.generation, key: current.forceKey === true };
+    }
+    record(stats.capture, performance.now() - started);
+    job.sent = performance.now();
+    current.channel.postMessage(payload, [pixels]);
+    stats.submitted++;
+    stats.peakInFlight = Math.max(stats.peakInFlight, pending.size);
+  } catch (error) {
+    if (job && !pending.has(job.id)) return;
+    if (job && job.generation !== generation) {
+      pending.delete(job.id);
+      return;
+    }
+    if (error.name === "SecurityError") {
+      fail("Chrome blocked access to decoded frames. Showing the original.");
+      blocked = true;
+    } else {
+      fail(error.message);
+    }
+  } finally {
+    if (job) copying--;
+    source?.close();
+  }
+}
+
+function attach(next, nextKey) {
+  if (video) {
+    video.cancelVideoFrameCallback(callback);
+    for (const event of mediaEvents) video.removeEventListener(event, reset);
+  }
+  video = next;
+  key = nextKey;
+  setZoom(false);
+  reset();
+  blocked = false;
+  retryAfter = 0;
+  clearStats();
+  if (!video) { stopSession(); return; }
+  video.parentElement.append(overlay);
+  for (const event of mediaEvents) video.addEventListener(event, reset);
+  callback = video.requestVideoFrameCallback(frame);
+}
+
+function syncPlayer() {
+  if (!enabled || document.hidden) return;
+  const visiblePlayer = localFixture || location.pathname === "/watch";
+  const next = visiblePlayer ? document.querySelector("#movie_player video.html5-main-video") : null;
+  const nextKey = location.pathname + "?" + (new URLSearchParams(location.search).get("v") || "") +
+    "|" + (next?.currentSrc || "");
+  if (video !== next || key !== nextKey) attach(next, nextKey);
+  const now = performance.now();
+  if (displayedFrameExpired(now)) fallBackForTiming(now);
+  if (lastShown && !place()) restore();
+  if (compare && video?.paused && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
+      !copying && !pending.size && !lastShown && performance.now() >= retryAfter && (!session || session.ready)) {
+    capture({ width: video.videoWidth, height: video.videoHeight, mediaTime: video.currentTime }, true);
+  }
+}
+
+function setEnabled(value) {
+  if (enabled === value) return;
+  enabled = value;
+  if (value) {
+    status = "Waiting for 1080p SDR at normal speed.";
+    syncPlayer();
+    watcher = setInterval(syncPlayer, 40);
+  } else {
+    clearInterval(watcher);
+    attach(null, "");
+    stopSession();
+    overlay.remove();
+    status = "Disabled";
+  }
+}
+
+function setOutput(value) {
+  const next = outputProfiles.has(value) ? value : defaultOutput;
+  if (next === output) return;
+  output = next;
+  reset();
+  clearStats();
+  const { width, height } = outputProfiles.get(output);
+  canvas.width = width;
+  canvas.height = height;
+  retryAfter = 0;
+  if (enabled && !blocked) status = "Waiting for " + output + " DLSS output.";
+}
+
+function setCompare(value) {
+  if (compare === value) return;
+  compare = value;
+  if (!compare) setZoom(false);
+  reset();
+  original.hidden = comparison.hidden = !compare;
+  overlay.classList.toggle("dlss-split", compare);
+}
+
+function setTemporal(value) {
+  if (temporal === value) return;
+  temporal = value;
+  reset();
+  clearStats();
+}
+
+function setDetail(value) {
+  if (detailBoost === value) return;
+  detailBoost = value;
+  reset();
+  clearStats();
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) { reset(); stopSession(); }
+  else syncPlayer();
+});
+document.addEventListener("fullscreenchange", () => { if (!overlay.hidden && !place()) restore(); });
+window.addEventListener("yt-navigate-start", () => { reset(); stopSession(); attach(null, ""); });
+window.addEventListener("yt-navigate-finish", syncPlayer);
+window.addEventListener("pagehide", () => { reset(); stopSession(); });
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local") return;
+  if (changes.output) setOutput(changes.output.newValue);
+  if (changes.compare) setCompare(changes.compare.newValue === true);
+  if (changes.temporal) setTemporal(changes.temporal.newValue === true);
+  if (changes.detailBoost) setDetail(detailLevel(changes.detailBoost.newValue));
+  if (changes.enabled) setEnabled(changes.enabled.newValue === true);
+});
+chrome.storage.local.get({ enabled: false, output: defaultOutput, compare: false, temporal: false, detailBoost: false }).then(settings => {
+  setOutput(settings.output);
+  setCompare(settings.compare === true);
+  setTemporal(settings.temporal === true);
+  setDetail(detailLevel(settings.detailBoost));
+  setEnabled(settings.enabled);
+});
+chrome.runtime.onMessage.addListener((message, sender, reply) => {
+  if (message.type === "dlss-status") reply(metrics());
+  if (message.type === "dlss-reset-metrics") { clearStats(); reply(true); }
+});

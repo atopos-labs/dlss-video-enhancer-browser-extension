@@ -1,0 +1,4 @@
+.deps/
+.test/
+build/
+.playwright-mcp/

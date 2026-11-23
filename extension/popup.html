@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>DLSS for YouTube</title>
+<style>
+  body { font: 14px system-ui, sans-serif; width: 245px; margin: 16px; }
+  label { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+  label + label { margin-top: 10px; justify-content: space-between; }
+  p { color: GrayText; margin: 10px 0 0; }
+  #timing { font-size: 12px; line-height: 1.4; }
+  :root { color-scheme: light dark; }
+</style>
+<label><input type="checkbox" id="enable" disabled> Enable DLSS Super Resolution</label>
+<label>Output resolution <select id="output" disabled></select></label>
+<label><input type="checkbox" id="compare" disabled> Compare original and DLSS</label>
+<label title="Sharpens edges after DLSS">Detail boost <select id="detail" disabled>
+  <option value="0">Off</option>
+  <option value="1">Standard</option>
+  <option value="2">Strong</option>
+</select></label>
+<label><input type="checkbox" id="temporal" disabled> Temporal DLSS (experimental)</label>
+<p id="status" role="status"></p>
+<p id="timing" hidden></p>
+<p id="history" hidden></p>
+<script src="format.js"></script>
+<script type="module" src="popup.js"></script>
+</html>

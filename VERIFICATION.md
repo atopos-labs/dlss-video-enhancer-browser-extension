@@ -1,0 +1,171 @@
+# Verification — DLSS output selection and comparison
+
+Tested November 23, 2026, on Windows with a GeForce RTX 4060 Laptop GPU, NVIDIA driver 621.14 and Chrome 157.0.8103.80. Chrome used a dedicated headless profile.
+
+## Source cadence, presentation lag, and Strong detail
+
+The video from the screenshot exposed 1920×1080 SDR frames at **23.976 FPS** in the muted test browser. With Strong detail and the original 95 ms buffer, it displayed 230 processed 4K frames in ten seconds, with 103 ms median picture lag against the browser media clock. A trial allowing the buffer to grow to 110 ms displayed 237 frames in ten seconds and increased median picture lag to 116 ms. The release uses a lower buffer limit for streams around 30 FPS and below. [YouTube test video](https://www.youtube.com/watch?v=sPyd8I220GI&t=30)
+
+Strong uses the same DLSS evaluation and luma edge threshold as Standard, with a larger sharpening amount. Each sharpened pixel still stays within its neighborhood’s existing luma range. An earlier adaptive-buffer run on the public 60 FPS test video displayed 55.3 FPS at 4K with Strong selected. It measured 79 ms median picture lag. [60 FPS test video](https://www.youtube.com/watch?v=aqz-KE-bpKQ)
+
+On the clean pan and independently moving subject references, Strong increased sampled edge gradients by 17.1% and 10.9% over base DLSS. Standard increased them by 12.1% and 7.9% on the same inputs. Strong changed reference PSNR by −0.50 dB and +0.30 dB versus base DLSS, respectively.
+
+YouTube ads prevented a matched rerun on the exact video after the lower limit was added. A muted local 1080p23.976-to-4K A/B measured the release behavior with comparison and Strong enabled. The two nine-second runs used the same 24 FPS fixture. The paused 2× comparison showed the requested detail level, retained the crop across a seek, and returned to normal size on playback.
+
+| Buffer | Displayed FPS | Median capture-to-display | Median picture lag |
+|---|---:|---:|---:|
+| Fixed 95 ms | 23.7 | 76.9 ms | 99.4 ms |
+| Adaptive, 75 ms ceiling | 23.3 | 62.6 ms | 101.5 ms |
+
+## Detail boost and comparison zoom
+
+The processed picture remains an NGX DLSS Super Resolution output. Detail boost optionally increases local luma contrast after DLSS, with a noise threshold and a clamp to the original neighborhood’s luma range. The base DLSS and Detail boost variants were tested at 4K with the same decoded 1080p frames on the RTX 4060 Laptop GPU.
+
+| Test | Gradient increase at strong luma edges | Change in reference YUV PSNR |
+|---|---:|---:|
+| Clean pan | 12.1% | −0.21 dB |
+| Compressed pan | 12.4% | −0.06 dB |
+| Grainy pan | 13.1% | −0.30 dB |
+| Pan with independent subject | 7.9% | +0.22 dB |
+
+We measured gradients at sampled pixels where the original DLSS luma changed by at least 10 levels to the right or down. The sampled flat regions showed zero luma RMS change. Detail boost is opt-in because the sharper appearance came with mixed reference fidelity.
+
+In muted Chrome, 1080p60 YouTube playback with Detail boost and 4K comparison displayed 538 processed frames in ten seconds (53.8 FPS) and resumed processing after seeking and entering fullscreen. The paused 3840×2160 comparison was displayed in a 560-pixel-wide player in that test. The 2× zoom magnified both sides equally, preserved the divider and crop after a paused seek, and reset when playback resumed. Toggling Detail boost off updated the same paused frame. [YouTube test video](https://www.youtube.com/watch?v=aqz-KE-bpKQ)
+
+## 4K inter-frame transport
+
+Sunshine uses low-delay H.264 with no B-frames and can explicitly request an IDR. Moonlight Web tracks missing frames and requests an IDR to recover from a broken decode chain. The helper now uses a short H.264 chain at 4K with explicit references, a bounded wait for reordered loopback replies, and independent-frame fallback if decoding stops. [Sunshine NVENC source](https://github.com/SunshineStream/Sunshine/blob/master/src/nvenc/nvenc_base.cpp) · [Moonlight Web transport notes](https://github.com/linckosz/moonlight-web/blob/main/docs/wiki/05-Streaming-and-Transports.md)
+
+| 4K native proof input | Independent stream | Predicted stream | Bytes saved | Decoded frames |
+|---|---:|---:|---:|---:|
+| Photo pan and cut | 27.03 MiB | 6.36 MiB | 76.5% | 60 of 60 in each |
+| Pan with independent subject | 3.49 MiB | 1.09 MiB | 68.7% | 48 of 48 in each |
+| 60 FPS test pattern | 19.75 MiB | 14.74 MiB | 25.4% | 120 of 120 in each |
+
+Against the uncompressed references, the decoded predicted stream differed from the independent stream’s PSNR by +0.05 dB on the photo pan and −0.01 dB on the moving-subject clip. Both streams used NVENC H.264 at QP 19. These results measure the change from one lossy transport to the other.
+
+The muted Chrome A/B used the same 1080p60 public YouTube source, 4K output, and temporal comparison settings on the RTX 4060 Laptop GPU. These are ten-second snapshots. Both runs used H.264 on the GPU. The helper’s median includes DLSS and NVENC. [YouTube test video](https://www.youtube.com/watch?v=aqz-KE-bpKQ)
+
+| Transport | Displayed FPS | Median encoded frame | Median helper time | Median picture lag |
+|---|---:|---:|---:|---:|
+| Independent H.264 | 23.3 | 0.8 MiB | 17.8 ms | 114 ms |
+| Inter-frame H.264 | 54.3 | 0.1 MiB | 14.0 ms | 104 ms |
+
+Chrome showed 543 processed frames with the new stream, of which 542 used DLSS history. The default per-frame DLSS mode displayed 54.5 FPS at 4K on the same source and resumed inter-frame output after seeking and switching to fullscreen. The local 1080p30 clip displayed 29.3 FPS at 4K. Pausing and seeking produced a fresh lossless still. Packet-order, missing-reference recovery and decoder-stall fallback checks also passed against a simulated decoder.
+
+MPCVR-Plus measured different costs for DLSS Super Resolution presets. On our clean 4K pan, J and K reduced native evaluation plus readback from 9.68 ms to 8.50 and 8.52 ms, with a PSNR loss of 1.29 and 1.28 dB. Preset M gave the same measured PSNR as automatic. The live helper keeps automatic preset selection. [MPCVR-Plus preset timings](https://github.com/HumbleUser33/MPCVR-Plus/blob/dlss5/README-DLSS5.md#dlss-super-resolution-experimental) · [NVIDIA preset definitions](https://github.com/NVIDIA/DLSS/blob/main/include/nvsdk_ngx_defs.h)
+
+## GitHub-informed motion refinement
+
+MPCVR-Plus reported better temporal DLSS results after refining global camera motion and keeping separate vectors for moving subjects. DLSS 5 Video Player found that per-frame DLSS beat temporal DLSS on five of six clips and documented why it avoids interpolating motion vectors at object boundaries. The helper now estimates a global translation at quarter-source-pixel precision, keeps a block’s local motion if it matches materially better, and expands the vectors without interpolation. The implementation uses our existing D3D11 compute path. [MPCVR-Plus measurements](https://github.com/HumbleUser33/MPCVR-Plus/blob/dlss5/README-DLSS5.md#dlss-super-resolution-experimental) · [DLSS 5 Video Player motion inputs](https://github.com/2600th/dlss5-video-player/blob/main/docs/ARCHITECTURE.md#temporal-guides) · [History benchmark](https://github.com/2600th/dlss5-video-player/blob/main/docs/measurements/sr-history-20260924/REPORT.md)
+
+On the RTX 4060 Laptop GPU, the 1080p60 inputs were upscaled to 4K with NGX DLSS and scored against the uncompressed 4K references. The first 48 frames of each test were scored before H.264 output encoding. The compressed pan used H.264 CRF 27 and the grainy version used seeded temporal luma noise. The moving-subject test composited a moving patterned rectangle over a pan of Windows ThemeA `img20.jpg`.
+
+| Test | Bicubic PSNR | Per-frame DLSS | Previous temporal | Refined temporal |
+|---|---:|---:|---:|---:|
+| Clean pan | 41.36 dB | 40.70 dB | 37.37 dB | 39.17 dB |
+| Compressed pan | 32.68 dB | 32.61 dB | 31.98 dB | 32.32 dB |
+| Grainy pan | 35.81 dB | 37.93 dB | 38.29 dB | 38.75 dB |
+| Pan with independent subject | 45.14 dB | 45.75 dB | 45.09 dB | 45.09 dB |
+
+The refined mode beat per-frame DLSS on the grainy pan by 0.82 dB and remained below it on the other three tests. It processed the four clips at 83.1–97.6 FPS in the native proof with NV12 readback and file I/O excluded. Per-frame output from the previous and current builds was byte-identical on the compressed pan. The temporal option remains experimental and off by default.
+
+In an isolated Chrome run with browser audio muted, 1080p60 YouTube playback with 4K comparison displayed 185 frames in 8.03 seconds (23.0 FPS). Of those, 182 used frame history. The helper dropped 125 requests. Median helper time was 18.4 ms, median browser transfer and copy time was 55.5 ms, and median picture lag against the media clock was 126 ms. Pausing and seeking reset history correctly, fullscreen restored the in-player canvas, and disabling DLSS hid it. [YouTube test video](https://www.youtube.com/watch?v=aqz-KE-bpKQ)
+
+## Experimental temporal DLSS
+
+Tested November 24, 2026, on the same RTX 4060 Laptop GPU. The native host evaluated real NGX DLSS Super Resolution and encoded with NVENC. On 120 different 1080p60 test-pattern frames it reused history 119 times. With file I/O excluded, throughput was 126.8 FPS at 1440p and 72.1 FPS at 4K. The same 4K proof with per-frame DLSS reached 73.5 FPS.
+
+The public YouTube source was decoded at 1080p60, with comparison enabled and eight seconds of playback per output. Media-clock lag measures the processed picture against YouTube’s original playback clock. Physical audio latency was outside this test. [Big Buck Bunny 60 FPS](https://www.youtube.com/watch?v=aqz-KE-bpKQ)
+
+| Output | Displayed FPS | Displayed with history | Helper drops | Median helper time | Median picture lag |
+|---|---:|---:|---:|---:|---:|
+| 1440p | 56.1 | 448 / 449 | 29 | 8.4 ms | 101 ms |
+| 4K | 46.5 | 372 / 373 | 31 | 16.8 ms | 112 ms |
+
+At both outputs, a seek while paused produced a fresh lossless comparison with history cleared. The YouTube player remained active, and disabling DLSS hid the comparison. At 4K, fullscreen and a second seek briefly fell back to the original picture.
+
+The final helper build also displayed 29.3 FPS at 4K from the local 1080p30 fixture, with 233 of 235 frames using history and a median picture lag of 103 ms. Direct loopback checks confirmed stale temporal requests are dropped and history resets after a timeline change, a gap over 100 ms, an output change, or a switch back from per-frame DLSS.
+
+For image quality, a 4K crop of Windows ThemeB `img24.jpg` moved 8 pixels horizontally and 2 pixels vertically per frame. The reference was kept at 4K and area-downsampled to 1440p for the other output. Every method received the same 1080p 4:2:0 input. PSNR is averaged across the first 48 frames in YUV before H.264 transport. An abrupt cut in the remaining 12 frames triggered a second reset at both resolutions.
+
+| Output | Bicubic | Per-frame DLSS | Temporal DLSS | Temporal change vs per-frame |
+|---|---:|---:|---:|---:|
+| 1440p | 45.48 dB | 42.69 dB | 37.97 dB | −4.71 dB |
+| 4K | 41.36 dB | 40.70 dB | 37.37 dB | −3.33 dB |
+
+Temporal remains off by default. This test measured a quality loss on one controlled camera pan. The helper supplies flat depth and estimated motion for video’s fixed sample grid. [NVIDIA DLSS input guide](https://github.com/NVIDIA-RTX/Streamline/blob/main/docs/ProgrammingGuideDLSS.md)
+
+## Picture quality
+
+On November 24, three stock 4K images were cropped to 3840×2160, reduced to 1080p, encoded at H.264 CRF 23 and decoded. Both the standard DLSS path and FFmpeg bicubic received the same decoded input. The uncompressed 4K originals were the references. The native proof excludes the live streaming encoder.
+
+| Sample | Bicubic RGB PSNR | DLSS RGB PSNR | DLSS preset K RGB PSNR |
+|---|---:|---:|---:|
+| Windows ThemeA img20 | 42.49 dB | 42.61 dB | 42.48 dB |
+| Windows ThemeB img24 | 31.65 dB | 31.69 dB | 31.37 dB |
+| Windows ThemeC img28 | 34.88 dB | 34.78 dB | 34.62 dB |
+
+DLSS and bicubic produced distinct pixels, with an RGB root-mean-square difference of 0.36–1.71 levels on an 8-bit scale. Standard DLSS changed PSNR versus bicubic by −0.09 to +0.13 dB and changed SSIM by less than 0.001. Preset K produced a lower SSIM than bicubic on all three samples. This small still-image test gives no evidence of a meaningful detail gain for decoded video. DLSS normally has access to game-rendered depth, motion vectors and jitter. The per-frame mode uses flat depth, zero motion and a reset on every evaluation. [NVIDIA DLSS integration guide](https://developer.nvidia.com/blog/how-to-integrate-nvidia-dlss-4-into-your-game-with-nvidia-streamline/) · [DLSS Video Player’s six-clip comparison](https://github.com/2600th/dlss5-video-player/blob/main/docs/measurements/sr-history-20260924/REPORT.md)
+
+## Hardware streaming
+
+Measured November 24, 2026, on the same RTX 4060 Laptop GPU and isolated Chrome installation.
+
+The native proof evaluated DLSS and encoded 60 independent H.264 keyframes with NVENC. This stage averaged 112.4 FPS at 1440p and 68.5 FPS at 4K, excluding file I/O. FFprobe verified both dimensions and all 60 frames at each resolution.
+
+The complete RTX-to-Chrome path was measured in an isolated Chrome session. The public YouTube runs used a 1080p source with comparison enabled. [Test video](https://www.youtube.com/watch?v=aqz-KE-bpKQ)
+
+| Source | DLSS output | Displayed frames | Displayed FPS |
+|---|---|---:|---:|
+| Local 60 FPS clip, 10 s | 1440p | 593 | 59.2 |
+| YouTube 60 FPS clip, 12 s | 1440p | 719 | 59.9 |
+| Local 30 FPS clip, 10 s | 4K | 293 | 29.3 |
+| YouTube 60 FPS clip, 10 s | 4K | 460 | 45.9 |
+
+The 1440p YouTube run displayed all 719 submitted frames. Median encoded payloads were 0.5 MiB at 1440p and 0.8 MiB at 4K. Median displayed video lag against Chrome’s original media clock was 103 ms at 1440p and 107 ms at 4K. Physical audio-output timing was outside this test. Both YouTube runs resumed DLSS after seeking and entering fullscreen. A separate public YouTube test also verified that lossless 4K paused comparison retained its divider position across seeking and fullscreen.
+
+## Lossless 4K transfer
+
+The RTX loopback test checked that a compressed reply decoded to the same checksum as the native frame before compression. With two frames in flight and 24 measured requests per format, the local test clip used 12,441,600 bytes per raw NV12 reply and a median of 895,447 bytes per compressed reply. Median round-trip time fell from 79.5 ms to 42.5 ms, including decoding in the benchmark client.
+
+On public YouTube playback, the paused comparison displayed a real 3840×2160 DLSS frame. The divider moved by pointer and keyboard, a seek generated a new paired frame, and the comparison stayed inside the fullscreen player. [Test video](https://www.youtube.com/watch?v=aqz-KE-bpKQ)
+
+For the live 4K comparison on the same video, the median payload was 5.9 MiB. Chrome showed zero processed frames over the eight-second sample and kept original playback visible. At 1440p, it displayed 43 processed frames over six seconds. Compression savings depend on the video, and neither live comparison sustained 30 FPS in these runs.
+
+## Two-frame pipeline
+
+An RTX loopback benchmark ran 55 requests at each depth, in the order one frame, two frames, then one frame again. All measured requests completed.
+
+| DLSS output | One frame in flight | Two frames in flight |
+|---|---:|---:|
+| 2560×1440 | 30.7 and 35.7 FPS | 50.3 FPS |
+| 3840×2160 | 19.9 and 21.5 FPS | 33.4 FPS |
+
+These figures measure the helper and loopback transport with a preloaded source frame. The two-frame round-trip medians were 39.3 ms at 1440p and 58.0 ms at 4K. The Chrome fixture test exercised overlapping requests and out-of-order replies. The display never moved backward, and paused comparison still passed.
+
+With the final timing changes, the isolated public YouTube test at 1440p submitted 225 frames and displayed 50 during an eight-second sample, or **6.2 displayed FPS**. The 30 FPS goal remains unmet in Chrome. A fresh candidate still has an 85 ms age limit. The previous displayed frame can bridge a missed result until its lag exceeds 150 ms.
+
+## Playback fallback stability
+
+An isolated Chrome timing test verified that a single late result leaves a fresh processed picture visible. Once that picture expires, playback returns to the original. The test also verified the cooldown, the requirement for a fresh run of timely frames, and reset on a playback change. The paused comparison, pointer and keyboard movement, seeking, and fullscreen also passed with fixture responses.
+
+## Comparison divider
+
+The isolated Chrome UI test used the local video and a fixture response while regular Chrome held the native helper. The popup toggle displayed the split view. A pointer drag moved the divider to 70%, and the Left Arrow moved it to 68% without changing the paused frame. Seeking refreshed both sides and kept the split position. The comparison survived fullscreen and disappeared when switched off.
+
+## Selectable output presets
+
+The native proof produced three frames at each of **2560×1440**, **3200×1800** and **3840×2160**. FFprobe confirmed the frame counts and dimensions. The authenticated loopback test then ran 1440p → 1800p → 2160p → 1440p in one native session and checked the NV12 response size after each switch. The two 1440p passes had median round trips of 59.8 and 33.0 ms. The 1800p and 2160p passes measured 73.8 and 76.6 ms respectively.
+
+Chrome applied the same sequence from the popup on the public YouTube clip and persisted the selected resolution. Over the four eight-second measurements it drew 7, 1, 0 and 19 processed frames respectively. The original video remained available as processing fell behind. None of the presets sustained 30 FPS in this browser test.
+
+## Earlier 1080p → 4K-only build
+
+- Chrome exposed the public YouTube clip and the local fixture as decoded 1920×1080 NV12. The extension’s original-resolution RGBA probe read 8,294,400 bytes from each source. [Public test clip](https://www.youtube.com/watch?v=aqz-KE-bpKQ)
+- The Windows helper initialized NVIDIA NGX D3D11 `SuperSampling` in Performance mode and evaluated 30 frames. FFprobe read 30 frames at 3840×2160. Native upload, DLSS and RGBA readback averaged **23.12 ms/frame**, excluding file I/O. [NVIDIA DLSS SDK](https://github.com/NVIDIA/DLSS)
+- The packed NV12 loopback benchmark ran 120 requests. Median round trip was **51.5 ms** and p95 was **68.8 ms**, averaging **19.1 serial FPS**. Median native work took **15.2 ms**, and HTTP plus copying took **35.8 ms**. The wrong-origin and wrong-token tests returned 403 and 401.
+- In the first end-to-end runs, the extension drew 15 of 90 submissions on YouTube over 15 seconds (**1.0 FPS**) and 62 of 107 submissions on the local fixture over 10 seconds (**6.2 FPS**). The YouTube run dropped 75 stale results and 283 busy slots. Median browser transport and copying outside the helper took **49.8 ms** among displayed YouTube frames. Median capture-to-draw latency was **75.4 ms** and the picture trailed the original media clock by **79.8 ms** median. Physical audio sync was outside this test.
+- The 30 FPS target was missed. The final extension waits for four consecutive timely results before showing the 4K canvas and restores the original when frames arrive late. In the final YouTube run, the local transport timed out and the original video continued playing, seeking and entering fullscreen. The final local run drew 19 frames in 8 seconds and showed the original again when processing fell behind.
+
+See [README.md](README.md) for build and verification commands.
