@@ -46,26 +46,27 @@ async function refresh() {
       copyDebug.disabled = false;
       debugReport.textContent = formatDebugReport(report);
     }
-    const detailUnavailable = report.detailBoost > report.maxDetailLevel;
+    const detailUnavailable = report.dlssEnabled && report.detailBoost > report.maxDetailLevel;
     status.textContent = detailUnavailable ? "Update the helper for this Detail boost setting." :
       report.compare && report.playing && report.waitingForTiming && !report.keepOriginal ?
         "Showing the original. Pause to compare a DLSS frame." : report.status;
-    timing.hidden = !report.playing || !report.transportMs || !report.nativeMs;
+    const sourceGeneration = !report.dlssEnabled && report.generationEnabled;
+    timing.hidden = !report.playing || (sourceGeneration ? !report.generatedFrames : !report.transportMs || !report.nativeMs);
     if (!timing.hidden) {
       const fps = report.generationEnabled && report.generatedFrames && report.sourceFps ?
         `${report.recentOutputFps.toFixed(1)} FPS displayed · ${report.sourceFps.toFixed(1)} FPS source` :
         report.sourceFps ? `${report.recentFps.toFixed(1)} of ${report.sourceFps.toFixed(1)} FPS displayed` :
         `${report.recentFps.toFixed(1)} FPS displayed`;
+      const lag = report.outputLagMs ?? report.mediaClockLagMs;
+      const lagText = lag ? " · Picture lag " + Math.round(lag.median) + " ms" : "";
       const target = report.outputChoice === autoOutput ? "Auto → " + report.output + " · " : "";
-      timing.textContent = target + fps + " · " +
+      timing.textContent = sourceGeneration ? fps + lagText : target + fps + " · " +
         (report.streaming ? "Hardware stream · " : "") + "Transfer " +
-        Math.round(report.transportMs.median) + " ms · Helper " + Math.round(report.nativeMs.median) + " ms" +
-        ((report.outputLagMs ?? report.mediaClockLagMs) ? " · Picture lag " +
-          Math.round((report.outputLagMs ?? report.mediaClockLagMs).median) + " ms" : "");
+        Math.round(report.transportMs.median) + " ms · Helper " + Math.round(report.nativeMs.median) + " ms" + lagText;
     }
     generationStatus.hidden = !report.generationEnabled || report.status === "Disabled";
     generationStatus.textContent = report.generationStatus ?? "";
-    history.hidden = !report.temporal || report.status === "Disabled";
+    history.hidden = !report.dlssEnabled || !report.temporal;
     if (!history.hidden) {
       history.textContent = report.temporalSupported === false ? "Update the helper to use temporal DLSS." :
         report.playing && report.historyFrames ? report.historyFrames + " shown with history · " +

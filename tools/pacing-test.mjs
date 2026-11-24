@@ -41,6 +41,7 @@ const replay = bursts => vm.runInContext(`(() => {
   streamDelay = initialStreamDelay;
   arrivalLags.length = 0;
   delaySamples = 0;
+  enabled = true;
   video = { currentTime: 0 };
   slowSource = true;
   const refresh = 1000 / 60, interval = 1000 * 1001 / 24000;

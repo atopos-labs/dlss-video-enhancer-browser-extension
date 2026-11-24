@@ -2,6 +2,19 @@
 
 Tested on Windows with a GeForce RTX 4060 Laptop GPU. Earlier headless checks used NVIDIA driver 621.14 and Chrome 157.0.8103.80.
 
+## Version 0.16.0 — Standalone frame generation
+
+With DLSS off, WebGPU presented **60.11 FPS** on the 1080p23.976 YouTube anime edit and **59.99 FPS** on a local 1080p23.976 clip. Both five-second samples kept 1920×1080 output and measured **58.4 ms** median picture lag against the original media clock. The muted Chrome tests recorded zero helper starts and zero frame submissions. Seeking in fullscreen, the comparison divider, pause and resume, and switching off frame generation passed. The local test also passed through a 60 FPS source without generating frames. [YouTube test clip](https://www.youtube.com/watch?v=sPyd8I220GI&t=60)
+
+A second local run switched from standalone mode to combined 4K DLSS and frame generation, then switched DLSS off while playback continued. The helper session closed, and standalone frame generation resumed at the source resolution without another helper start.
+
+```powershell
+node tools/chrome-test.mjs 'http://127.0.0.1:18765/tools/local.html?24' generation-source
+node tools/chrome-test.mjs 'https://www.youtube.com/watch?v=sPyd8I220GI&t=60' generation-source
+```
+
+Set `DLSS_TEST_GENERATION_UI=1` before the local command to also test switching from an active DLSS session. That check requires the installed RTX helper.
+
 ## 4K60 on the YouTube anime edit
 
 Each backend ran the same 15-second section (1:15–1:30) fullscreen on the external 3840×2160 monitor. The RTX 4060 Laptop GPU used driver 621.24. Chrome played muted in a separate profile. The source was 1920×1080 at 23.976 FPS. NVIDIA DLSS Super Resolution produced the 4K base frames live with Strong Detail enabled and the original/DLSS divider off. [YouTube test section](https://www.youtube.com/watch?v=sPyd8I220GI&t=75)

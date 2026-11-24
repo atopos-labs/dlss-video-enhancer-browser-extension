@@ -12,7 +12,7 @@ const chrome = process.env.DLSS_CHROME ?? "C:/Program Files/Google/Chrome/Applic
 const monitorTest = mode === "monitor";
 const position = process.env.DLSS_TEST_POSITION;
 if (monitorTest && !/^-?\d+,-?\d+$/.test(position ?? "")) throw Error("Set DLSS_TEST_POSITION to x,y on the 4K display");
-const profile = resolve(".test", mode === "generation-proof" ? "chrome-generation-proof" : "chrome-pipe");
+const profile = resolve(".test", ["generation-proof", "generation-source"].includes(mode) ? "chrome-" + mode : "chrome-pipe");
 const browser = spawn(chrome, [
   ...(monitorTest ? ["--window-position=" + position, "--window-size=1200,800"] : ["--headless=new"]),
   "--mute-audio", "--remote-debugging-pipe", "--enable-unsafe-extension-debugging",
@@ -330,6 +330,65 @@ try {
         !(result.titleError < 4 && result.disappearanceError < 4)) {
       throw Error("Motion interpolation, cut handling, or overlay protection failed");
     }
+  } else if (mode === "generation-source") {
+    async function waitForState(description, expression) {
+      for (let attempt = 0; attempt < 60; attempt++) {
+        if (await run(expression, isolated.id)) return;
+        await delay(150);
+      }
+      throw Error(description + ": " + JSON.stringify(await run("debugSnapshot()", isolated.id)));
+    }
+    await run(`(() => {
+      const start = startSession;
+      globalThis.testHelperStarts = 0;
+      startSession = () => { testHelperStarts++; start(); };
+    })()`, isolated.id);
+    const popup = await setPopup(id, false, "2160p", true, false, 0, true);
+    if (popup.enabled || !popup.frameGeneration) throw Error("Frame generation could not be enabled independently");
+    await waitForState("No standalone generated frames", `stats.generated >= 10 && !overlay.hidden &&
+      !comparison.hidden && processedLabel.textContent === "Frame generation" &&
+      canvas.width === video.videoWidth && canvas.height === video.videoHeight &&
+      generatedCanvas.width === canvas.width && generatedCanvas.height === canvas.height`);
+    await run("clearStats()", isolated.id);
+    await delay(5000);
+    const playback = await run(`({...debugSnapshot(), helperStarts:testHelperStarts, muted:video.muted})`, isolated.id);
+    console.log(JSON.stringify({standalone:playback}));
+    if (playback.outputFps < 50 || !playback.generatedFrames || playback.helperStarts || playback.helperReady ||
+        playback.submitted || playback.presentationOrderDrops) throw Error("Standalone frame generation missed its playback checks");
+    await run("document.querySelector('#movie_player').requestFullscreen()", undefined, true);
+    const target = await run("video.currentTime = Math.min(video.currentTime + 2, video.duration - 3)", isolated.id);
+    await waitForState("Generation did not resume in fullscreen after seek", `!video.seeking && !overlay.hidden &&
+      !generatedCanvas.hidden && document.fullscreenElement?.contains(overlay) &&
+      lastShown?.media >= ${target - 0.1} && lastShown.media < ${target + 3}`);
+    await run("video.pause()", isolated.id);
+    await waitForState("Paused source was obscured", "video.paused && overlay.hidden && !presentationQueue.length");
+    await run("video.play()", isolated.id);
+    await waitForState("Generation did not resume after pause", "!overlay.hidden && !generatedCanvas.hidden");
+    let expectedHelperStarts = 0;
+    if (process.env.DLSS_TEST_GENERATION_UI === "1") {
+      await setPopup(id, true, "2160p", true, false, 0, true);
+      await waitForState("Combined DLSS and frame generation did not activate", `enabled && session?.ready &&
+        lastShown?.interframe && stats.generated >= 10 && canvas.height === 2160`);
+      expectedHelperStarts = await run("testHelperStarts", isolated.id);
+      await setPopup(id, false, undefined, true, false, 0, true);
+      await waitForState("Turning off DLSS did not switch to source frames", `!enabled && !session &&
+        !generatedCanvas.hidden && stats.generated >= 10 && canvas.height === video.videoHeight &&
+        testHelperStarts === ${expectedHelperStarts}`);
+      console.log(JSON.stringify({combinedToStandalone:true, helperStarts:expectedHelperStarts}));
+    }
+    if (local) {
+      await run(`(() => {
+        video.src = "/local-60fps.mp4";
+        video.play().catch(() => {});
+      })()`, isolated.id);
+      await waitForState("60 FPS input did not bypass generation", "video.currentSrc.endsWith('/local-60fps.mp4') && generationInterval === 0 && overlay.hidden");
+    }
+    await setPopup(id, false, undefined, false, false, 0, false);
+    await waitForState("Source overlay did not clear when disabled", "!generationEnabled && overlay.hidden && !overlay.isConnected");
+    const stopped = await run(`({disabled:!generationEnabled && overlay.hidden && !overlay.isConnected,
+      helperStarts:testHelperStarts})`, isolated.id);
+    if (!stopped.disabled || stopped.helperStarts !== expectedHelperStarts) throw Error("Standalone mode did not shut down cleanly");
+    console.log(JSON.stringify({stopped}));
   } else if (mode === "source-ladder") {
     const qualities = [[144,"tiny"], [240,"small"], [360,"medium"], [480,"large"], [720,"hd720"], [1080,"hd1080"], [1440,"hd1440"]];
     let failed = false;

@@ -45,10 +45,10 @@ At 4K output, a 1080p source uses DLSS **Performance** mode and a 1440p source u
 
 ## Playback controls
 
-- **Compare original and DLSS** puts the original on the left and the processed picture on the right. Drag the divider or focus it and use the arrow keys. Pause and select **2× zoom** to inspect fine detail.
+- **Compare with original** puts the original on the left and the processed picture on the right. Drag the divider or focus it and use the arrow keys. For DLSS stills, pause and select **2× zoom** to inspect fine detail.
 - **Detail boost** applies optional sharpening after DLSS. **Standard** and **Strong** increase edge contrast. Choose **Off** to compare the base reconstruction.
 - **Temporal DLSS (experimental)** estimates motion between decoded frames and reuses frame history. It defaults to off because it reduced fidelity in the project’s moving-reference test.
-- **Frame generation (60 FPS)** is off by default. Enable it alongside DLSS Super Resolution to target 60 FPS for source video below 30 FPS. It uses Chrome WebGPU optical flow between adjacent DLSS-upscaled frames and needs a hardware WebGPU adapter and H.264 hardware streaming. The original side of the comparison stays at the source cadence. The mode buffers up to one additional source interval for typical film rates, increasing picture lag against YouTube’s original audio.
+- **Frame generation (60 FPS)** targets 60 FPS for SDR video below 30 FPS and is off by default. With DLSS disabled, it uses Chrome WebGPU to interpolate directly from decoded frames at the source resolution. This mode works without installing the RTX helper. With DLSS enabled, it interpolates between the upscaled frames from the H.264 hardware stream. Both modes require hardware WebGPU, keep the original side of the comparison at source cadence, and buffer adjacent pictures while YouTube plays its original audio.
 
 ## Debug stats
 
