@@ -28,6 +28,7 @@ let buffer = "";
 const pending = new Map();
 const realms = new Map();
 const captionRequests = [];
+let adapterWarning;
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 browser.stdio[4].setEncoding("utf8");
 browser.stdio[4].on("data", chunk => {
@@ -48,6 +49,9 @@ browser.stdio[4].on("data", chunk => {
     if (message.method === "Network.responseReceived" &&
         new URL(message.params.response.url).pathname === "/api/timedtext") {
       captionRequests.push(message.params.response.status);
+    }
+    if (message.method === "Log.entryAdded" && /powerPreference.*requestAdapter\(\)/.test(message.params.entry.text)) {
+      adapterWarning = message.params.entry.text;
     }
     if (message.id && pending.has(message.id)) {
       const {resolve, reject, timer} = pending.get(message.id);
@@ -257,6 +261,7 @@ try {
   }
 
   if (mode === "generation-proof") {
+    await call("Log.enable", {}, tab);
     const result = await run(`(async () => {
       const width = 256, height = 144;
       const canvas = document.createElement("canvas"), sample = document.createElement("canvas");
@@ -312,12 +317,15 @@ try {
         titleCount++;
       }
       for (const frame of [start, finish, black, white, field, title]) frame.close();
+      const adapter = renderer.device.adapterInfo;
       renderer.destroy();
       return {warped:warped/count, blend:blend/count, difference:difference/count, cutBefore, cutAfter,
-        titleError:titleError/titleCount, disappearanceError:disappearanceError/titleCount};
+        titleError:titleError/titleCount, disappearanceError:disappearanceError/titleCount,
+        adapter:{vendor:adapter?.vendor, architecture:adapter?.architecture, fallback:adapter?.isFallbackAdapter}};
     })().catch(error => ({error:error.message ?? String(error)}))`, isolated.id);
     console.log(JSON.stringify(result));
     if (result.error) throw Error(result.error);
+    if (adapterWarning) throw Error(adapterWarning);
     if (result.warped >= result.blend || result.difference < 5 || result.cutBefore > 5 || result.cutAfter < 250 ||
         !(result.titleError < 4 && result.disappearanceError < 4)) {
       throw Error("Motion interpolation, cut handling, or overlay protection failed");

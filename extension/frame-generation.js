@@ -151,7 +151,8 @@ fn endpoint(uv: vec2f, alpha: f32) -> vec4f {
 
 class FrameInterpolator {
   static async create(canvas, unavailable) {
-    const adapter = await navigator.gpu?.requestAdapter({ powerPreference: "high-performance" });
+    // Chrome on Windows uses the adapter already selected for the browser.
+    const adapter = await navigator.gpu?.requestAdapter();
     if (!adapter || adapter.info.isFallbackAdapter) throw Error("Hardware WebGPU is unavailable");
     const device = await adapter.requestDevice();
     try {
