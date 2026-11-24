@@ -42,11 +42,22 @@ At 4K output, a 1080p source uses DLSS **Performance** mode and a 1440p source u
 
 ## Playback controls
 
-- A green **DLSS** badge appears in the top-right corner of the video while a processed picture is visible. Click it to inspect live FPS, frame drops, queue depth, capture and helper timings, and picture lag. Click again or press Escape while the badge or report has focus to close it. The same report is available from **Debug stats** in the extension popup during original playback. **Copy stats as JSON** copies a snapshot for troubleshooting.
 - **Compare original and DLSS** puts the original on the left and the processed picture on the right. Drag the divider or focus it and use the arrow keys. Pause and select **2× zoom** to inspect fine detail.
 - **Detail boost** applies optional sharpening after DLSS. **Standard** and **Strong** increase edge contrast. Choose **Off** to compare the base reconstruction.
 - **Temporal DLSS (experimental)** estimates motion between decoded frames and reuses frame history. It defaults to off because it reduced fidelity in the project’s moving-reference test.
-- The popup reports processed FPS, transfer time, helper time and picture lag against YouTube’s media clock. The original picture stays visible during startup and returns if processed frames fall too far behind.
+
+## Debug stats
+
+Click the green **DLSS** badge in the top-right corner of the video to open the live report, including in fullscreen. The badge appears when a processed frame is visible. If playback falls back to the original, the green indicator disappears and an open report switches to **Picture Original**. You can also open **Debug stats** in the extension popup while the original is playing.
+
+| Report field | How to read it |
+|---|---|
+| FPS · source / recent / average | Compare the decoded source cadence with processed frames drawn over the last five seconds. Average FPS covers the full measurement window. |
+| Browser frames / dropped | Chrome’s counters for the source video. The capture, stale and helper drop counters track where the extension skips work. |
+| Capture / transfer / helper queue / native helper | Compare the time spent capturing frames, transferring them, waiting for the GPU helper and processing them. Each row shows the median, 95th percentile and sample count. |
+| Media clock lag | How far the processed frame’s timestamp trails YouTube’s playback clock when the extension draws it. |
+
+Click the badge again to close the report, or press **Escape** while the badge or report has focus. To share a playback problem, reproduce it and select **Debug stats → Copy stats as JSON** in the extension popup. Include the snapshot, GPU model and whether the video was fullscreen in your issue.
 
 ## Measured performance
 
