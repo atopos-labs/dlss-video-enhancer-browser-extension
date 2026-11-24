@@ -2,6 +2,14 @@
 
 Tested on Windows with a GeForce RTX 4060 Laptop GPU. Earlier headless checks used NVIDIA driver 621.14 and Chrome 157.0.8103.80.
 
+## Version 0.14.0 — player badge and debug report
+
+A muted Chrome profile on the RTX 4060 Laptop GPU processed a 1080p YouTube clip at 4K with comparison enabled. Mouse clicks opened the badge report during playback in the normal and fullscreen players. Both reported native helper timings and advancing frame counts. The local 24 FPS test also checked that the active indicator disappeared on fallback, the open report showed the original picture, and disabling the extension removed the badge. The popup export test intercepted the clipboard write and checked the JSON fields. [YouTube test clip](https://www.youtube.com/watch?v=sPyd8I220GI&t=30)
+
+```powershell
+node tools/chrome-test.mjs 'https://www.youtube.com/watch?v=sPyd8I220GI&t=30' debug-ui
+```
+
 ## Version 0.13.0 — variable source resolution
 
 On November 24, a muted Chrome profile on the RTX 4060 Laptop GPU switched quality tiers within the same public YouTube watch page. Chrome confirmed the decoded source dimensions, a source-sized comparison canvas and advancing hardware-streamed DLSS frames at each upscale target. A local HTML5 test repeated the sequence with moving FFmpeg patterns. [Public test video](https://www.youtube.com/watch?v=sPyd8I220GI)

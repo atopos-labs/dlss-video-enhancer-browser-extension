@@ -42,6 +42,7 @@ At 4K output, a 1080p source uses DLSS **Performance** mode and a 1440p source u
 
 ## Playback controls
 
+- A green **DLSS** badge appears in the top-right corner of the video while a processed picture is visible. Click it to inspect live FPS, frame drops, queue depth, capture and helper timings, and picture lag. Click again or press Escape while the badge or report has focus to close it. The same report is available from **Debug stats** in the extension popup during original playback. **Copy stats as JSON** copies a snapshot for troubleshooting.
 - **Compare original and DLSS** puts the original on the left and the processed picture on the right. Drag the divider or focus it and use the arrow keys. Pause and select **2× zoom** to inspect fine detail.
 - **Detail boost** applies optional sharpening after DLSS. **Standard** and **Strong** increase edge contrast. Choose **Off** to compare the base reconstruction.
 - **Temporal DLSS (experimental)** estimates motion between decoded frames and reuses frame history. It defaults to off because it reduced fidelity in the project’s moving-reference test.

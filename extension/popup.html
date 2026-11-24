@@ -8,6 +8,10 @@
   label + label { margin-top: 10px; justify-content: space-between; }
   p { color: GrayText; margin: 10px 0 0; }
   #timing { font-size: 12px; line-height: 1.4; }
+  #debug { margin-top: 12px; border-top: 1px solid GrayText; padding-top: 8px; }
+  #debug summary { cursor: pointer; font-weight: 600; }
+  body:has(#debug[open]) { width: 365px; }
+  #debug-report { max-height: 235px; overflow: auto; font: 12px/1.5 Consolas, monospace; }
   :root { color-scheme: light dark; }
 </style>
 <label><input type="checkbox" id="enable" disabled> Enable DLSS Super Resolution</label>
@@ -22,6 +26,13 @@
 <p id="status" role="status"></p>
 <p id="timing" hidden></p>
 <p id="history" hidden></p>
+<details id="debug">
+  <summary>Debug stats</summary>
+  <pre id="debug-report" tabindex="0" aria-label="DLSS debug stats"></pre>
+  <button id="copy-debug" type="button" disabled>Copy stats as JSON</button>
+  <span id="copy-status" role="status"></span>
+</details>
 <script src="format.js"></script>
+<script src="debug.js"></script>
 <script type="module" src="popup.js"></script>
 </html>

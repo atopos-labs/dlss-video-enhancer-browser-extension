@@ -55,7 +55,65 @@ zoom.hidden = true;
 zoom.textContent = "2× zoom";
 zoom.setAttribute("aria-pressed", "false");
 comparison.append(zoom);
+const debugHud = document.createElement("div");
+debugHud.className = "dlss-debug-hud";
+const badge = document.createElement("button");
+badge.hidden = true;
+badge.type = "button";
+badge.className = "dlss-active-badge";
+badge.textContent = "DLSS";
+badge.title = "DLSS active · Debug stats";
+badge.setAttribute("aria-label", "DLSS active, debug stats");
+badge.setAttribute("aria-expanded", "false");
+const debugPanel = document.createElement("pre");
+debugPanel.className = "dlss-debug-panel";
+debugPanel.id = "dlss-playback-stats";
+debugPanel.tabIndex = 0;
+debugPanel.hidden = true;
+debugPanel.setAttribute("aria-label", "DLSS debug stats");
+badge.setAttribute("aria-controls", debugPanel.id);
 overlay.append(original, processedLayer, comparison);
+debugHud.append(badge, debugPanel);
+
+let debugTimer;
+function updateBadge(active) {
+  if (debugHud.hasAttribute("data-active") !== active) {
+    debugHud.toggleAttribute("data-active", active);
+    badge.textContent = active ? "DLSS" : "Close stats";
+    badge.title = active ? "DLSS active · Debug stats" : "Close debug stats";
+    badge.setAttribute("aria-label", badge.title);
+  }
+  badge.hidden = !active && debugPanel.hidden;
+}
+function setDebugOpen(open) {
+  clearInterval(debugTimer);
+  debugPanel.hidden = !open;
+  badge.setAttribute("aria-expanded", String(open));
+  updateBadge(!!lastShown && !overlay.hidden);
+  if (open) {
+    const refresh = () => { debugPanel.textContent = formatDebugReport(debugSnapshot()); };
+    refresh();
+    debugTimer = setInterval(refresh, 1000);
+  }
+}
+badge.addEventListener("click", event => {
+  event.stopPropagation();
+  setDebugOpen(debugPanel.hidden);
+});
+for (const control of [badge, debugPanel]) {
+  for (const event of ["pointerdown", "mousedown", "dblclick", "keyup"]) {
+    control.addEventListener(event, e => e.stopPropagation());
+  }
+  control.addEventListener("keydown", event => {
+    event.stopPropagation();
+    if (event.key === "Escape" && !debugPanel.hidden) {
+      event.preventDefault();
+      setDebugOpen(false);
+      badge.focus({preventScroll:true});
+    }
+  });
+}
+debugPanel.addEventListener("click", event => event.stopPropagation());
 
 function setZoom(value) {
   overlay.classList.toggle("dlss-zoom", value);
@@ -198,7 +256,19 @@ function resetWarmup() {
   timelyStreak = 0;
 }
 
+function debugSnapshot() {
+  const source = video ?? document.querySelector("#movie_player video.html5-main-video");
+  const quality = source?.getVideoPlaybackQuality();
+  return { ...metrics(), processedVisible:!!lastShown && overlay.isConnected && !overlay.hidden,
+    extensionVersion:chrome.runtime.getManifest().version, lastFrameId:lastShown?.id, lastFrameTime:lastShown?.media,
+    playing:!!source && !source.paused && !source.seeking && !document.hidden,
+    videoWidth:source?.videoWidth, videoHeight:source?.videoHeight, outputWidth:canvas.width, outputHeight:canvas.height,
+    browserFrames:quality?.totalVideoFrames, browserDrops:quality?.droppedVideoFrames, helperReady:session?.ready === true,
+    inFlight:pending.size, inFlightLimit:session?.inFlightLimit, queuedForDisplay:presentationQueue.length };
+}
+
 function restore() {
+  if (!overlay.hidden) updateBadge(false);
   overlay.hidden = true;
   lastShown = undefined;
   filmDeadline = undefined;
@@ -557,6 +627,7 @@ function present(job, { pixels, compressed = false, decodedFrame, nativeMs, queu
   if (overlay.hidden) {
     overlay.hidden = false;
     if (!place()) { restore(); return; }
+    updateBadge(true);
   }
   if (compare && lastShown?.detail !== detail) {
     processedLabel.textContent = detail === 2 ? "DLSS + Strong Detail" : detail === 1 ? "DLSS + Detail" : "DLSS";
@@ -730,6 +801,8 @@ async function capture(meta, still) {
 }
 
 function attach(next, nextKey) {
+  if (!debugPanel.hidden) setDebugOpen(false);
+  debugHud.remove();
   if (video) {
     video.cancelVideoFrameCallback(callback);
     for (const event of mediaEvents) video.removeEventListener(event, reset);
@@ -744,6 +817,7 @@ function attach(next, nextKey) {
   clearStats();
   if (!video) { stopSession(); return; }
   video.parentElement.append(overlay);
+  video.closest("#movie_player").append(debugHud);
   for (const event of mediaEvents) video.addEventListener(event, reset);
   callback = video.requestVideoFrameCallback(frame);
 }
@@ -817,7 +891,7 @@ function setDetail(value) {
 }
 
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) { reset(); stopSession(); }
+  if (document.hidden) { if (!debugPanel.hidden) setDebugOpen(false); reset(); stopSession(); }
   else syncPlayer();
 });
 document.addEventListener("fullscreenchange", () => { if (!overlay.hidden && !place()) restore(); });
@@ -840,6 +914,7 @@ chrome.storage.local.get({ enabled: false, output: defaultOutput, compare: false
   setEnabled(settings.enabled);
 });
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
+  if (message.type === "dlss-debug") reply(debugSnapshot());
   if (message.type === "dlss-status") reply(metrics());
   if (message.type === "dlss-reset-metrics") { clearStats(); reply(true); }
 });

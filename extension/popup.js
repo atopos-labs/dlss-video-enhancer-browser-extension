@@ -6,6 +6,11 @@ const detail = document.querySelector("#detail");
 const status = document.querySelector("#status");
 const timing = document.querySelector("#timing");
 const history = document.querySelector("#history");
+const debug = document.querySelector("#debug");
+const debugReport = document.querySelector("#debug-report");
+const copyDebug = document.querySelector("#copy-debug");
+const copyStatus = document.querySelector("#copy-status");
+let latestSnapshot;
 const settings = await chrome.storage.local.get({ enabled: false, output: defaultOutput, compare: false, temporal: false, detailBoost: false });
 for (const [value, { label }] of outputProfiles) outputSelect.add(new Option(label, value));
 outputSelect.value = outputProfiles.has(settings.output) ? settings.output : defaultOutput;
@@ -27,7 +32,13 @@ outputSelect.addEventListener("change", () => chrome.storage.local.set({ output:
 const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
 async function refresh() {
   try {
-    const report = await chrome.tabs.sendMessage(tab.id, { type: "dlss-status" });
+    const detailed = debug.open;
+    const report = await chrome.tabs.sendMessage(tab.id, { type: detailed ? "dlss-debug" : "dlss-status" });
+    if (detailed && debug.open) {
+      latestSnapshot = report;
+      copyDebug.disabled = false;
+      debugReport.textContent = formatDebugReport(report);
+    }
     const detailUnavailable = report.detailBoost > report.maxDetailLevel;
     status.textContent = detailUnavailable ? "Update the helper for this Detail boost setting." :
       report.compare && report.playing && report.waitingForTiming ?
@@ -53,7 +64,23 @@ async function refresh() {
     status.textContent = "Open a YouTube watch page to use DLSS.";
     timing.hidden = true;
     history.hidden = true;
+    latestSnapshot = undefined;
+    copyDebug.disabled = true;
+    debugReport.textContent = "No report available. Open or refresh a YouTube watch page.";
   }
 }
+debug.addEventListener("toggle", () => {
+  copyStatus.textContent = "";
+  if (debug.open) refresh();
+});
+copyDebug.addEventListener("click", async () => {
+  if (!latestSnapshot) return;
+  try {
+    await navigator.clipboard.writeText(JSON.stringify(latestSnapshot, null, 2));
+    copyStatus.textContent = "Copied";
+  } catch {
+    copyStatus.textContent = "Select the stats above to copy.";
+  }
+});
 refresh();
 setInterval(refresh, 500);

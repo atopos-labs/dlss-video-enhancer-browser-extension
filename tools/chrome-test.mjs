@@ -83,6 +83,20 @@ async function setPopup(extensionId, checked, output, compare, temporal, detail)
       if (await run("Boolean(document.querySelector('#enable:enabled'))")) break;
       await delay(100);
     }
+    if (mode === "debug-ui") {
+      await run("document.querySelector('#debug summary').click()");
+      for (let i = 0; i < 25 && !await run("!document.querySelector('#copy-debug').disabled"); i++) await delay(100);
+      const report = await run("document.querySelector('#debug-report').textContent");
+      if (!report.includes("Media clock lag") || !report.includes("Helper drops")) throw Error("Popup debug report unavailable: " + report);
+      // Check the exported snapshot without replacing the user's clipboard.
+      await run(`Object.defineProperty(navigator.clipboard, "writeText", {value:async value => {
+        globalThis.testSnapshot = JSON.parse(value);
+      }});
+      document.querySelector("#copy-debug").click();`);
+      if (!await run("Number.isFinite(testSnapshot.delivered) && 'nativeMs' in testSnapshot && 'mediaClockLagMs' in testSnapshot")) {
+        throw Error("JSON export missing playback metrics");
+      }
+    }
     return await run(`(async () => {
       const button = document.querySelector("#enable:enabled");
       const selector = document.querySelector("#output:enabled");
@@ -544,6 +558,45 @@ try {
           "newSourceClearedQuality", "clearedOnReset"]
           .every(key => result[key])) throw Error("Frame timing regression: " + JSON.stringify(result));
     console.log(JSON.stringify({timing:result}, null, 2));
+  } else if (mode === "debug-ui") {
+    await setPopup(id, true, "2160p", true);
+    for (const fullscreen of [false, true]) {
+      if (fullscreen) await run("document.querySelector('#movie_player').requestFullscreen()", undefined, true);
+      await delay(800);
+      let point;
+      for (let i = 0; i < 120 && !point; i++) {
+        point = await run(`(() => {
+          if (stats.delivered < 12 || !lastShown || overlay.hidden || !!document.fullscreenElement !== ${fullscreen}) return;
+          if (${fullscreen} && !document.fullscreenElement.contains(badge)) return;
+          const r = badge.getBoundingClientRect(), x = r.x + r.width/2, y = r.y + r.height/2;
+          if (document.elementFromPoint(x,y) === badge) return {x,y};
+        })()`, isolated.id);
+        if (!point) await delay(200);
+      }
+      if (!point) throw Error("Badge unreachable: " + await run("status", isolated.id));
+      await call("Input.dispatchMouseEvent", {type:"mousePressed", ...point, button:"left", clickCount:1}, tab);
+      await call("Input.dispatchMouseEvent", {type:"mouseReleased", ...point, button:"left", clickCount:1}, tab);
+      const debug = await run("({ open:!debugPanel.hidden, expanded:badge.getAttribute('aria-expanded'), text:debugPanel.textContent, playing:!video.paused, ...debugSnapshot() })", isolated.id);
+      if (!debug.open || debug.expanded !== "true" || !debug.text.includes("Capture to draw") ||
+          !debug.nativeMs?.samples || !debug.playing) throw Error("Missing live debug stats: " +
+            JSON.stringify({fullscreen, point, open:debug.open, expanded:debug.expanded, status:debug.status,
+              playing:debug.playing, visible:debug.processedVisible, frames:debug.delivered,
+              hit:await run("document.elementFromPoint(" + point.x + "," + point.y + ")?.className")}));
+      console.log(JSON.stringify({fullscreen, input:[debug.videoWidth,debug.videoHeight], displayed:debug.delivered,
+        helperMs:debug.nativeMs.median, inFlight:debug.inFlight, badgeHit:true}));
+      if (local && fullscreen) {
+        await run("setCompare(false); video.pause()", isolated.id);
+        await delay(1250);
+        if (!await run("!debugPanel.hidden && !debugHud.hasAttribute('data-active') && debugPanel.textContent.includes('Picture    Original')", isolated.id)) {
+          throw Error("Debug panel lost the fallback state");
+        }
+      }
+      await run("badge.click()", isolated.id);
+      if (!await run("debugPanel.hidden", isolated.id)) throw Error("Debug panel did not close");
+    }
+    await run("document.exitFullscreen()");
+    await setPopup(id, false);
+    if (await run("badge.getClientRects().length !== 0", isolated.id)) throw Error("Active badge remained after disable");
   } else if (mode === "compare" || mode === "compare-ui") {
     if (mode === "compare-ui") {
       // Exercise the real capture and presentation paths without claiming the active GPU session.

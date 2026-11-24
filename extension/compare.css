@@ -52,7 +52,70 @@
 }
 
 .dlss-compare-label:first-child { left: 12px; }
-.dlss-compare-label:nth-child(2) { right: 12px; }
+.dlss-compare-label:nth-child(2) { right: 84px; }
+
+.dlss-debug-hud {
+  position: absolute;
+  inset: 0;
+  z-index: 65;
+  pointer-events: none;
+}
+
+.dlss-debug-hud > [hidden] { display: none !important; }
+
+/* Leave room for YouTube's fullscreen title and player actions. */
+#movie_player:fullscreen:not(.ytp-autohide) .dlss-debug-hud {
+  top: 48px;
+}
+
+.dlss-active-badge, .dlss-debug-panel {
+  position: absolute;
+  z-index: 2;
+  right: 12px;
+  box-sizing: border-box;
+  pointer-events: auto;
+  color: #f5f7f8;
+  background: #10171cf2;
+  border: 1px solid #ffffff45;
+  border-radius: 5px;
+}
+
+.dlss-active-badge {
+  top: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  font: 700 12px/1.25 system-ui, sans-serif;
+  cursor: pointer;
+}
+
+.dlss-debug-hud[data-active] .dlss-active-badge::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #98dc40;
+}
+
+.dlss-active-badge:focus-visible, .dlss-debug-panel:focus-visible {
+  outline: 2px solid #98dc40;
+}
+
+.dlss-debug-panel {
+  top: 42px;
+  max-width: calc(100% - 24px);
+  max-height: calc(100% - 96px);
+  margin: 0;
+  padding: 10px 12px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  white-space: pre;
+  user-select: text;
+  text-align: left;
+  text-shadow: none;
+  font: 12px/1.55 Consolas, monospace;
+}
 
 .dlss-compare-handle {
   position: absolute;
