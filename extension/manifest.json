@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "DLSS for YouTube",
-  "version": "0.14.7",
+  "version": "0.15.0",
   "permissions": [
     "storage",
     "nativeMessaging"
@@ -19,6 +19,7 @@
         "format.js",
         "lz4.js",
         "stream-decoder.js",
+        "frame-generation.js",
         "probe.js",
         "debug.js",
         "player.js"

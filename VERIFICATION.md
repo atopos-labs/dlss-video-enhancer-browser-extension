@@ -2,6 +2,126 @@
 
 Tested on Windows with a GeForce RTX 4060 Laptop GPU. Earlier headless checks used NVIDIA driver 621.14 and Chrome 157.0.8103.80.
 
+## 4K60 on the YouTube anime edit
+
+Each backend ran the same 15-second section (1:15–1:30) fullscreen on the external 3840×2160 monitor. The RTX 4060 Laptop GPU used driver 621.24. Chrome played muted in a separate profile. The source was 1920×1080 at 23.976 FPS. NVIDIA DLSS Super Resolution produced the 4K base frames live with Strong Detail enabled and the original/DLSS divider off. [YouTube test section](https://www.youtube.com/watch?v=sPyd8I220GI&t=75)
+
+| Interpolator | Displayed FPS | Draw gap p95 | Gaps over 25 ms | Picture lag median / p95 |
+|---|---:|---:|---:|---:|
+| WebGPU optical flow | 59.95 | 21.0 ms | 2 | 146.6 / 159.9 ms |
+| FFmpeg NVIDIA optical flow (`fruc_vulkan`) | 58.29 | 27.8 ms | 70 | 229.8 / 275.3 ms |
+
+Both timed runs had zero source drops, DLSS fallbacks, timestamp reversals, and draw gaps over 50.5 ms. The FFmpeg path discarded 32 queued frames during the sample. Its round trip included Vulkan decode, optical flow, H.264 encode, local transfer and browser decode. Picture lag is relative to the original media clock. Both runs were muted, so audible sync was outside the test.
+
+After the timed FFmpeg run, the harness matched generated frames from both backends at the same fraction between the same DLSS base frames. At 1:30.906, WebGPU held the incoming shot while FFmpeg produced a noisy composite across the cut. At 1:31.365 and 1:32.541, WebGPU visibly bent newly appearing or disappearing lettering, while FFmpeg visibly broke up and ghosted the lettering. These are three selected artifact examples, with no ground-truth intermediate frames. WebGPU remains the playback backend.
+
+The overlay protection follow-up uses the original pixel positions from the nearer DLSS frame where bidirectional optical flow cannot match newly uncovered or covered detail. It kept the lettering straight in a repeat of the 1:31.365 frame, sampled at the same point between the same two source pictures. The synthetic shader check also passed for appearing and disappearing text, translating scenery, and hard cuts. To save the WebGPU-only reference sheets, set `DLSS_BENCH_VISUAL_SECONDS=4` on the WebGPU run below. The sheets go to `.test/fg-ab-tools/anime-webgpu-guard/`.
+
+With the shorter generation playout delay and the full expiry margin, the repeat at 1:15–1:30 displayed **59.90 FPS**. Median / p95 picture lag was **117.4 / 130.4 ms**, versus 146.6 / 159.9 ms in the earlier WebGPU run. Draw gap p95 stayed at 21.0 ms. Gaps over 25 ms rose from 2 to 6, with zero over 50.5 ms and zero fallbacks or timestamp reversals in either run. A more aggressive delay reduction had one fallback and averaged 57.42 FPS. These figures cover one timed run per setting on the same clip segment.
+
+To reproduce, set `DLSS_BENCH_FFMPEG` to a Windows FFmpeg build with `fruc_vulkan` and `h264_vulkan`. The sample sheets are written to `.test/fg-ab-tools/anime-visual/`.
+
+```powershell
+$env:DLSS_TEST_POSITION = '-1800,80'
+$env:DLSS_TEST_MONITOR_PHASE = 'fullscreen'
+$env:DLSS_TEST_DETAIL = '2'
+$env:DLSS_TEST_COMPARE = '0'
+$env:DLSS_BENCH_START_AT = '75'
+$env:DLSS_TEST_FRAME_GENERATION = '1'
+$clip = 'https://www.youtube.com/watch?v=sPyd8I220GI&t=60'
+Remove-Item Env:DLSS_TEST_INTERPOLATOR -ErrorAction SilentlyContinue
+node tools/chrome-test.mjs $clip monitor 15
+$env:DLSS_TEST_INTERPOLATOR = 'ffmpeg'
+$env:DLSS_BENCH_VISUAL_SECONDS = '7'
+node tools/chrome-test.mjs $clip monitor 15
+```
+
+## 4K60 interpolation backend comparison
+
+I compared all three paths on the RTX 4060 Laptop GPU with driver 621.24. Each 12-second sample began at the 42-second mark of the same local 1080p23.976 motion clip. A separate muted Chrome profile displayed the output fullscreen on the external 3840×2160 monitor. NVIDIA DLSS Super Resolution produced the 4K base frames live with Strong Detail enabled. The comparison divider was off for all three runs. FPS and gaps count distinct presentation timestamps observed in Chrome. Picture lag is relative to the source media clock. [FFmpeg NVIDIA optical flow source](https://github.com/FFmpeg/FFmpeg/blob/master/libavfilter/vf_fruc_vulkan.c) · [RIFE Vulkan implementation](https://github.com/styler00dollar/VapourSynth-RIFE-ncnn-Vulkan)
+
+| Interpolator | Visible output FPS | Draw gap p95 | Gaps over 25 / 50.5 ms | Picture lag median / p95 |
+|---|---:|---:|---:|---:|
+| WebGPU optical flow | 59.80 | 21.0 ms | 3 / 0 | 117 / 129 ms |
+| FFmpeg `fruc_vulkan` | 60.08 | 21.0 ms | 26 / 0 | 167 / 178 ms |
+| RIFE 4.22 Lite, ncnn Vulkan | 2.16 | 527.8 ms | 25 / 25 | 12.7 / 17.7 s |
+
+All three runs kept the underlying DLSS stream near its full source cadence, with no source drops or DLSS fallbacks. FFmpeg used build `05c674c913`, the hardware optical-flow engine on the RTX 4060, a 4×4 flow grid and the fast preset. The live candidate decoded the existing 4K DLSS H.264 stream on Vulkan, interpolated it, encoded it with `h264_vulkan`, and decoded the result in Chrome. Its standalone decode/interpolate/encode path reached 174 FPS on the same DLSS-rendered clip when fed as fast as possible. The live prototype adds a codec and transport pass compared with the existing browser path. [FFmpeg filter documentation](https://ffmpeg.org/ffmpeg-filters.html#fruc_005fvulkan)
+
+Full-resolution RIFE Lite reached 2.96 FPS in a separate 4K inference test using one request at a time. The live run filled the bounded input queue and its displayed frames became too old to follow the original audio. The timing table shows how far behind that experiment got. The benchmark player now discards results over 350 ms behind the source clock. TensorRT and lower-resolution RIFE inference were outside this comparison.
+
+**WebGPU remains the playback backend.** It had 23 fewer gaps over 25 ms and approximately 51 ms lower median picture lag than the FFmpeg prototype in the matched sample. This comparison establishes playback timing under this workload. It did not score visual interpolation artifacts or test either native candidate on a public YouTube stream.
+
+To reproduce the matched monitor runs, create the 60-second fixture from `.test/local-24fps.mp4`. Set `DLSS_BENCH_FFMPEG` to a Windows FFmpeg build with `fruc_vulkan` and `h264_vulkan`. For RIFE, put VapourSynth R82 on `PYTHONPATH` and point `DLSS_BENCH_RIFE_PLUGIN` and `DLSS_BENCH_RIFE_MODEL` to the ncnn plugin and its `rife-v4.22_lite_ensembleFalse` model directory. The equivalent portable FFmpeg and VapourSynth assets are available upstream. [FFmpeg build used](https://www.gyan.dev/ffmpeg/builds/) · [VapourSynth R82](https://github.com/vapoursynth/vapoursynth/releases/tag/R82)
+
+```powershell
+New-Item -ItemType Directory -Force .test/fg-ab-tools | Out-Null
+ffmpeg -stream_loop 2 -i .test/local-24fps.mp4 -c copy .test/fg-ab-tools/fixture.mp4
+$env:DLSS_TEST_POSITION = '-1800,80'
+$env:DLSS_TEST_MONITOR_PHASE = 'fullscreen'
+$env:DLSS_TEST_COMPARE = '0'
+$env:DLSS_TEST_DETAIL = '2'
+$env:DLSS_BENCH_START_AT = '42'
+$env:DLSS_TEST_FRAME_GENERATION = '1'
+$fixture = 'http://127.0.0.1:18765/tools/local.html?24bench'
+Remove-Item Env:DLSS_TEST_INTERPOLATOR -ErrorAction SilentlyContinue
+node tools/chrome-test.mjs $fixture monitor 12
+$env:DLSS_TEST_INTERPOLATOR = 'ffmpeg'
+node tools/chrome-test.mjs $fixture monitor 12
+$env:DLSS_TEST_INTERPOLATOR = 'rife'
+node tools/chrome-test.mjs $fixture monitor 12
+```
+
+## Version 0.15.0 — 60 FPS frame generation
+
+The optional browser pass estimates forward and backward motion on luminance samples, then warps the two adjoining DLSS pictures at a 60 Hz output cadence. A hard-cut check selects an endpoint. This WebGPU pass uses decoded video, while the helper continues to run NVIDIA DLSS Super Resolution. NVIDIA's game Frame Generation integration expects scene buffers and a swap chain. [NVIDIA Streamline integration guide](https://github.com/NVIDIA-RTX/Streamline/blob/main/docs/ProgrammingGuideDLSS_G.md) · [WebGPU video textures](https://www.w3.org/TR/webgpu/#gpuexternaltexture)
+
+On the 4K monitor, an eight-second local 1080p23.976 clip drew 478 pictures at **59.68 FPS**, including 287 generated draws, with the divider and Strong Detail enabled. There were no fallbacks or timestamp reversals. The median / p95 output picture lag was 151 / 165 ms against the source clock. Audio was muted during verification.
+
+A 24-second YouTube run on the 1080p23.976 anime edit drew **59.68 FPS** at 4K with the divider and Strong Detail enabled and counted 858 generated draws. Output picture lag was 146 / 157 ms median / p95. There were zero fallbacks and timestamp reversals. Playback resumed after a seek, and disabling generation in the popup restored ordinary DLSS in fullscreen. To reproduce, use the monitor commands below with `DLSS_TEST_FRAME_GENERATION=1`, `DLSS_TEST_GENERATION_UI=1` and the anime timestamp set to `t=8`. [YouTube test clip](https://www.youtube.com/watch?v=sPyd8I220GI&t=8)
+
+With the toggle enabled on the 60 FPS YouTube clip, both bypass checks produced zero generated draws. The first ordinary DLSS run lost its helper connection. The repeat averaged 55.67 FPS over 20 seconds and recovered from one timing fallback. The cadence replay also verifies that 29.97 FPS qualifies and 30 FPS bypasses generation. [60 FPS test clip](https://www.youtube.com/watch?v=aqz-KE-bpKQ&t=30)
+
+`node tools/chrome-test.mjs 'http://127.0.0.1:18765/tools/local.html' generation-proof` checks rendered pixels from a synthetic translation and a hard cut. On a grayscale scale from 0 to 255, mean absolute error against the known intermediate picture was 0.56 for motion interpolation and 17.32 for a cross-fade. Samples at one-third and two-thirds were distinct. The hard-cut outputs held black and white endpoints.
+
+## Version 0.14.9 — 4K film playback under browser jitter
+
+The v0.14.8 report showed 12.2 recent processed FPS on a 24 FPS source. The helper reported zero drops and no queue delay. Capture took 58 ms at p95, reply IPC took 40 ms, and decoding took 34 ms. The player counted 48 stale frames and three timing fallbacks in 14.5 seconds.
+
+The 4K film scheduler adapts its playout delay from 75 to 135 ms and admits new pictures up to 200 ms late under sustained jitter. It retains the current picture through short delivery gaps and returns to the original when the picture gets too old. Film uploads stay in capture order when concurrent frame copies finish out of order. The decoder allows 70 ms for a delayed film reference and restarts that timer as the chain makes progress. The stats panel reports deadline, dependency and ordering drops. Higher picture lag is the trade-off during sustained jitter because YouTube still supplies the original audio.
+
+In the 240-frame deterministic burst replay, the previous scheduler displayed 186 frames and dropped 54. The new scheduler displayed 231 and dropped nine. Neither replay reversed playback order. Median / p95 picture lag increased from 109 / 130 ms to 146 / 184 ms. Run `node tools/pacing-test.mjs` to repeat it.
+
+The live stress test injected repeatable delays into browser capture, reply delivery and decode on the reported anime clip. Both 24-second samples ran muted and fullscreen on the external 4K monitor with the stats panel, comparison and Strong Detail enabled. [YouTube test clip](https://www.youtube.com/watch?v=sPyd8I220GI&t=8)
+
+| 1080p23.976 → 4K stress run | Processed FPS | Stale frames | Superseded in helper | Timing fallbacks | Median / p95 picture lag |
+|---|---:|---:|---:|---:|---:|
+| Early buffer trial | 15.07 | 60 | 30 | 5 | 142 / 185 ms |
+| v0.14.9 | 22.32 | 22 | 6 | 1 | 139 / 173 ms |
+
+The final run recovered from its fallback and recorded zero processed-frame rewinds. It still recorded 52 draw gaps over 50.5 ms. To reproduce, use the monitor test commands below with `DLSS_TEST_BROWSER_JITTER=1` and change the anime timestamp to `t=8`.
+
+The ordinary 60 FPS regression check reached 59.50 processed FPS from 1080p to 4K over 24 seconds, with comparison and Strong Detail on. Chrome dropped eight source frames, the extension counted four stale frames, and the player recorded zero fallbacks. Median / p95 picture lag was 79 / 91 ms. [60 FPS test clip](https://www.youtube.com/watch?v=aqz-KE-bpKQ&t=30)
+
+## Version 0.14.8 — recovery from 4K frame drops
+
+The v0.14.7 field report showed 7.0 processed FPS on a 23.976 FPS video. Five timing fallbacks left only 130 of 244 timely results visible. The retry delay used to double on every timing fallback. The new player checks again after 250 ms and still requires a steady stream before switching back. The switch waits for a processed frame at or after the timestamp of the held original picture.
+
+Fast 4K playback can hold up to two extra jobs after their HTTP response reaches the decoder. Capture continues to respect the helper's six-request limit. If an established streaming request loses its response, the player drops that frame and requests an H.264 keyframe. Three consecutive failures restart the helper while the original picture plays.
+
+Muted fullscreen tests used a separate Chrome profile on the external 3840×2160 monitor. Both clips were decoded at 1920×1080 and upscaled to fixed 4K with the divider and Strong detail on. FPS counts distinct DLSS pictures drawn. Lag measures picture timestamps against the source media clock. [Anime clip](https://www.youtube.com/watch?v=sPyd8I220GI&t=62) · [60 FPS clip](https://www.youtube.com/watch?v=aqz-KE-bpKQ&t=30)
+
+| Run | Seconds | Source / processed frames | Processed FPS | Fallbacks / recoveries | Median / p95 picture lag |
+|---|---:|---:|---:|---:|---:|
+| Anime, steady playback | 25 | 600 / 600 | 23.98 | 0 / 0 | 77.9 / 88.6 ms |
+| Anime, three forced 280 ms display stalls | 19 | 456 / 401 | 21.09 | 3 / 3 | 78.0 / 86.5 ms |
+| 60 FPS clip, steady playback | 24 | 1,441 / 1,430 | 59.56 | 0 / 0 | 91.6 / 98.1 ms |
+| 60 FPS clip, three forced HTTP response losses | 22 | 1,321 / 1,231 | 55.91 | 1 / 1 | 87.6 / 94.4 ms |
+
+The final ordinary 60 FPS sample had nine browser source drops and one stale processed frame. The transfer p95 was 22.3 ms, including a 20.6 ms HTTP loopback p95. The anime returned to 23.8 FPS after the forced stalls. The 60 FPS clip returned to 58.4 FPS after the forced response losses. All three transport drops were counted, the hardware stream stayed initialized, and both tests recorded zero processed-frame rewinds. A 32-second development run reached 57.40 FPS and exposed the single failed HTTP request that previously ended the session. The alternate ArrayBuffer upload trial was interrupted by YouTube playback and yielded no valid comparison.
+
+Use the monitor test commands below with `DLSS_TEST_MONITOR_PHASE=fullscreen`. Set `DLSS_TEST_TIMING_STALLS=1` for the anime disruption test or `DLSS_TEST_TRANSFER_FAILURES=1` for the 60 FPS transport test. Run `node tools/pacing-test.mjs` for the scheduler and bounded-queue checks.
+
 ## Version 0.14.7 — fixed 4K frame pacing
 
 MPCVR-Plus measures presentation timing against individual refreshes and prepares frames ahead of presentation. MPV can tune its own audio clock to the display cadence. Moonlight Web reports repeat and skip judder when decoded frames are drawn as soon as they arrive. This extension adapts its 4K buffer within 75–95 ms. At faster cadences it uses Chrome’s expected presentation timestamp and bounds it against YouTube’s media clock. Film playback keeps a steady cadence against that media clock. The fallback watchdog checks whether the source has produced a newer picture. [MPCVR-Plus pacing notes](https://github.com/HumbleUser33/MPCVR-Plus/blob/dlss5/README-DLSS5.md) · [mpv timing options](https://github.com/mpv-player/mpv/blob/master/DOCS/man/options.rst) · [Moonlight Web transport notes](https://github.com/linckosz/moonlight-web/blob/main/docs/wiki/05-Streaming-and-Transports.md) · [Video frame callback specification](https://wicg.github.io/video-rvfc/)
@@ -354,7 +474,10 @@ node tools/chrome-test.mjs 'https://www.youtube.com/watch?v=sPyd8I220GI&t=30' li
 # Adjust the window origin for another monitor layout.
 $env:DLSS_TEST_POSITION = '-1800,80'
 $env:DLSS_TEST_COMPARE = '1'
-node tools/chrome-test.mjs 'https://www.youtube.com/watch?v=sPyd8I220GI&t=30' monitor 15
+$env:DLSS_TEST_DETAIL = '2'
+$env:DLSS_TEST_MONITOR_PHASE = 'fullscreen'
+node tools/chrome-test.mjs 'https://www.youtube.com/watch?v=sPyd8I220GI&t=62' monitor 25
+node tools/chrome-test.mjs 'https://www.youtube.com/watch?v=aqz-KE-bpKQ&t=30' monitor 24
 
 # Switch source resolutions in one muted YouTube tab, testing output changes and passthrough.
 node tools/chrome-test.mjs 'https://www.youtube.com/watch?v=sPyd8I220GI&t=15' source-ladder

@@ -18,6 +18,7 @@
 
 .dlss-overlay[hidden],
 .dlss-overlay > [hidden],
+.dlss-processed > [hidden],
 .dlss-compare-zoom[hidden] {
   display: none !important;
 }

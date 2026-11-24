@@ -42,6 +42,7 @@ window.addEventListener("message", event => {
         query.set("generation", history.generation);
         query.set("time", history.time);
       }
+      const bridgeStart = performance.timeOrigin + performance.now();
       const response = await fetch(url + "?" + query, {
         method: "POST",
         headers: { Authorization: "Bearer " + token, "Content-Type": "application/octet-stream" },
@@ -81,12 +82,19 @@ window.addEventListener("message", event => {
       const nativeMs = Number(/dlss;dur=([\d.]+)/.exec(timing)?.[1]);
       const queueMs = Number(/gpuqueue;dur=([\d.]+)/.exec(timing)?.[1] ?? 0);
       channel.postMessage({ id, pixels: wire, avcPacket, compressed, nativeMs, queueMs, wireBytes: wire.byteLength,
+        bridgeStart, bridgeEnd: performance.timeOrigin + performance.now(),
         asyncNvenc: avcPacket ? timing.includes("nvenc-async") : undefined,
         qp: Number(response.headers.get("X-DLSS-QP")) || undefined,
         history: response.headers.get("X-DLSS-History"), reference, detail: detailLevel(Number(response.headers.get("X-DLSS-Detail"))) }, [wire]);
     } catch (error) {
-      channel.postMessage({ id, error: error.name === "TimeoutError" ?
-        "Local frame transport timed out. Showing the original." : error.message });
+      if (error instanceof TypeError && useAvc && configuration === initializedConfiguration) {
+        // A broken HTTP connection can lose an already encoded reference.
+        // Report the gap instead of resending that frame into the helper.
+        channel.postMessage({ id, dropped: true, transportFailure: true });
+      } else {
+        channel.postMessage({ id, error: error.name === "TimeoutError" ?
+          "Local frame transport timed out. Showing the original." : error.message });
+      }
     } finally {
       inFlight--;
     }

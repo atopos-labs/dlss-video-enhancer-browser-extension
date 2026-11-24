@@ -1,0 +1,250 @@
+const interpolationVertex = `
+struct VertexOutput {
+  @builtin(position) position: vec4f,
+  @location(0) uv: vec2f,
+}
+@vertex fn vertex(@builtin(vertex_index) index: u32) -> VertexOutput {
+  let uv = vec2f(f32((index << 1u) & 2u), f32(index & 2u));
+  return VertexOutput(vec4f(uv * vec2f(2, -2) + vec2f(-1, 1), 0, 1), uv);
+}`;
+
+const interpolationLuma = `
+@group(0) @binding(0) var linearSampler: sampler;
+@group(0) @binding(1) var picture: texture_external;
+@fragment fn fragment(in: VertexOutput) -> @location(0) vec4f {
+  let offset = vec2f(0.001, 0.002);
+  let color = (textureSampleBaseClampToEdge(picture, linearSampler, in.uv - offset) +
+    textureSampleBaseClampToEdge(picture, linearSampler, in.uv + offset) +
+    textureSampleBaseClampToEdge(picture, linearSampler, in.uv + offset * vec2f(-1, 1)) +
+    textureSampleBaseClampToEdge(picture, linearSampler, in.uv + offset * vec2f(1, -1))) * 0.25;
+  return vec4f(dot(color.rgb, vec3f(0.2126, 0.7152, 0.0722)), 0, 0, 1);
+}`;
+
+const interpolationMotion = `
+@group(0) @binding(0) var previous: texture_2d<f32>;
+@group(0) @binding(1) var next: texture_2d<f32>;
+
+fn luma(image: texture_2d<f32>, p: vec2i) -> f32 {
+  return textureLoad(image, clamp(p, vec2i(0), vec2i(textureDimensions(image)) - 1), 0).r;
+}
+
+fn matchCost(origin: texture_2d<f32>, destination: texture_2d<f32>, p: vec2i, delta: vec2i) -> f32 {
+  var error = 0.0;
+  for (var y = -3; y <= 3; y += 3) {
+    for (var x = -3; x <= 3; x += 3) {
+      let point = p + vec2i(x, y);
+      error += abs(luma(origin, point) - luma(destination, point + delta));
+    }
+  }
+  // Prefer small vectors in flat or ambiguous areas.
+  return error / 9.0 + 0.0015 * length(vec2f(delta));
+}
+
+fn search(origin: texture_2d<f32>, destination: texture_2d<f32>, p: vec2i) -> vec2f {
+  var winner = vec2i(0);
+  var score = matchCost(origin, destination, p, winner);
+  for (var radius = 8; radius >= 1; radius /= 2) {
+    let center = winner;
+    for (var y = -1; y <= 1; y++) {
+      for (var x = -1; x <= 1; x++) {
+        let candidate = center + vec2i(x, y) * radius;
+        let cost = matchCost(origin, destination, p, candidate);
+        if (cost < score) { winner = candidate; score = cost; }
+      }
+    }
+  }
+  return vec2f(winner) / vec2f(textureDimensions(origin));
+}
+
+@fragment fn fragment(in: VertexOutput) -> @location(0) vec4f {
+  let p = vec2i(in.uv * vec2f(textureDimensions(previous)));
+  return vec4f(search(previous, next, p), search(next, previous, p));
+}`;
+
+const interpolationCut = `
+@group(0) @binding(0) var previous: texture_2d<f32>;
+@group(0) @binding(1) var next: texture_2d<f32>;
+@group(0) @binding(2) var motion: texture_2d<f32>;
+@fragment fn fragment() -> @location(0) vec4f {
+  let size = vec2i(textureDimensions(previous));
+  let flowSize = vec2i(textureDimensions(motion));
+  var mean = 0.0;
+  var changed = 0.0;
+  for (var y = 0; y < 9; y++) {
+    for (var x = 0; x < 16; x++) {
+      let uv = (vec2f(f32(x), f32(y)) + 0.5) / vec2f(16, 9);
+      let displacement = textureLoad(motion, vec2i(uv * vec2f(flowSize)), 0).xy;
+      let offset = clamp(vec2i((uv + displacement) * vec2f(size)), vec2i(0), size - 1);
+      let diff = abs(textureLoad(previous, vec2i(uv * vec2f(size)), 0).r - textureLoad(next, offset, 0).r);
+      mean += diff;
+      changed += select(0.0, 1.0, diff > 0.16);
+    }
+  }
+  return vec4f(select(0.0, 1.0, mean / 144.0 > 0.16 && changed > 64.0), 0, 0, 1);
+}`;
+
+const interpolationDisocclusion = `
+@group(0) @binding(0) var previous: texture_2d<f32>;
+@group(0) @binding(1) var next: texture_2d<f32>;
+@group(0) @binding(2) var motion: texture_2d<f32>;
+
+fn sampleLuma(image: texture_2d<f32>, p: vec2i, size: vec2i) -> f32 {
+  return textureLoad(image, clamp(p, vec2i(0), size - 1), 0).r;
+}
+
+@fragment fn fragment(in: VertexOutput) -> @location(0) vec4f {
+  let size = vec2i(textureDimensions(previous));
+  let tiles = vec2i(textureDimensions(motion));
+  let center = vec2i(in.uv * vec2f(size));
+  var uncovered = 0u;
+  // Include adjoining tiles so that a stroke and its nearby background use the same endpoint.
+  for (var y = -8; y <= 8; y += 2) {
+    for (var x = -8; x <= 8; x += 2) {
+      let p = clamp(center + vec2i(x, y), vec2i(0), size - 1);
+      let a = sampleLuma(previous, p, size);
+      let b = sampleLuma(next, p, size);
+      if (abs(a - b) > 0.105) {
+        let flow = textureLoad(motion, p * tiles / size, 0) * vec4f(vec2f(size), vec2f(size));
+        let errorA = abs(a - sampleLuma(next, p + vec2i(round(flow.xy)), size));
+        let errorB = abs(b - sampleLuma(previous, p + vec2i(round(flow.zw)), size));
+        uncovered += select(0u, 1u, max(errorA, errorB) > 0.115);
+      }
+    }
+  }
+  return vec4f(smoothstep(3.0, 8.0, f32(uncovered)), 0, 0, 1);
+}`;
+
+const interpolationDraw = `
+@group(0) @binding(0) var linearSampler: sampler;
+@group(0) @binding(1) var previous: texture_external;
+@group(0) @binding(2) var next: texture_external;
+@group(0) @binding(3) var motion: texture_2d<f32>;
+@group(0) @binding(4) var cut: texture_2d<f32>;
+@group(0) @binding(5) var<uniform> time: vec4f;
+@group(0) @binding(6) var disocclusion: texture_2d<f32>;
+
+fn endpoint(uv: vec2f, alpha: f32) -> vec4f {
+  if (alpha < 0.5) { return textureSampleBaseClampToEdge(previous, linearSampler, uv); }
+  return textureSampleBaseClampToEdge(next, linearSampler, uv);
+}
+
+@fragment fn fragment(in: VertexOutput) -> @location(0) vec4f {
+  let alpha = time.x;
+  let uv = in.uv;
+  // Retain the approaching endpoint on hard edits and flashes.
+  if (textureLoad(cut, vec2i(0), 0).r > 0.5) {
+    return endpoint(uv, alpha);
+  }
+  let hold = textureSampleLevel(disocclusion, linearSampler, uv, 0).r;
+  if (hold > 0.98) { return endpoint(uv, alpha); }
+  let flow = textureSampleLevel(motion, linearSampler, uv, 0);
+  let forward = textureSampleLevel(motion, linearSampler, uv - flow.xy * alpha, 0).xy;
+  let backward = textureSampleLevel(motion, linearSampler, uv - flow.zw * (1.0 - alpha), 0).zw;
+  let a = textureSampleBaseClampToEdge(previous, linearSampler, uv - forward * alpha);
+  let b = textureSampleBaseClampToEdge(next, linearSampler, uv - backward * (1.0 - alpha));
+  // Avoid averaging strongly different colors at occlusion boundaries.
+  let mismatch = length(a.rgb - b.rgb);
+  let weight = mix(alpha, step(0.5, alpha), smoothstep(0.13, 0.38, mismatch));
+  if (hold < 0.02) { return mix(a, b, weight); }
+  return mix(mix(a, b, weight), endpoint(uv, alpha), hold);
+}`;
+
+class FrameInterpolator {
+  static async create(canvas, unavailable) {
+    const adapter = await navigator.gpu?.requestAdapter({ powerPreference: "high-performance" });
+    if (!adapter || adapter.info.isFallbackAdapter) throw Error("Hardware WebGPU is unavailable");
+    const device = await adapter.requestDevice();
+    try {
+      const format = navigator.gpu.getPreferredCanvasFormat();
+      const shaders = [interpolationLuma, interpolationMotion, interpolationCut, interpolationDisocclusion, interpolationDraw];
+      const targetFormats = ["rgba8unorm", "rgba16float", "rgba8unorm", "r8unorm", format];
+      const pipelines = await Promise.all(shaders.map(async (source, index) => {
+        const module = device.createShaderModule({ code: interpolationVertex + "\n" + source });
+        const compilation = await module.getCompilationInfo();
+        const error = compilation.messages.find(message => message.type === "error");
+        if (error) throw Error(error.message);
+        return device.createRenderPipelineAsync({ layout: "auto", vertex: { module, entryPoint: "vertex" },
+          fragment: { module, entryPoint: "fragment", targets: [{format:targetFormats[index]}] } });
+      }));
+      const context = canvas.getContext("webgpu");
+      if (!context) throw Error("WebGPU canvas is unavailable");
+      context.configure({ device, format, alphaMode: "opaque" });
+      const renderer = new FrameInterpolator(canvas, context, device, pipelines);
+      device.lost.then(info => { if (info.reason !== "destroyed") unavailable(info.message); });
+      device.addEventListener("uncapturederror", event => unavailable(event.error.message));
+      return renderer;
+    } catch (error) {
+      device.destroy();
+      throw error;
+    }
+  }
+
+  constructor(canvas, context, device, pipelines) {
+    this.canvas = canvas;
+    this.context = context;
+    this.device = device;
+    this.pipelines = pipelines;
+    this.sampler = device.createSampler({ minFilter:"linear", magFilter:"linear" });
+    const texture = (size, format) => device.createTexture({ size, format,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+    this.luma = [texture([256,144], "rgba8unorm"), texture([256,144], "rgba8unorm")];
+    this.motion = texture([32,18], "rgba16float");
+    this.cut = texture([1,1], "rgba8unorm");
+    this.disocclusion = texture([32,18], "r8unorm");
+    this.uniforms = device.createBuffer({size:16, usage:GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
+    this.weights = new Float32Array(4);
+  }
+
+  remember(frame, id) {
+    this.previous?.close();
+    this.previous = frame.clone();
+    this.previousId = id;
+    this.nextId = undefined;
+  }
+
+  renderPass(encoder, pipeline, texture, resources) {
+    const bindGroup = this.device.createBindGroup({ layout:pipeline.getBindGroupLayout(0),
+      entries:resources.map((resource, binding) => ({binding, resource})) });
+    const pass = encoder.beginRenderPass({ colorAttachments:[{ view:texture.createView(), loadOp:"clear", storeOp:"store",
+      clearValue:{r:0,g:0,b:0,a:1} }] });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bindGroup);
+    pass.draw(3);
+    pass.end();
+  }
+
+  draw(next, previousId, nextId, alpha) {
+    if (previousId !== this.previousId || !this.previous) return false;
+    const device = this.device;
+    const previousTexture = device.importExternalTexture({source:this.previous});
+    const nextTexture = device.importExternalTexture({source:next});
+    const encoder = device.createCommandEncoder();
+    if (nextId !== this.nextId) {
+      const luma = this.luma.map(texture => texture.createView());
+      this.renderPass(encoder, this.pipelines[0], this.luma[0], [this.sampler, previousTexture]);
+      this.renderPass(encoder, this.pipelines[0], this.luma[1], [this.sampler, nextTexture]);
+      this.renderPass(encoder, this.pipelines[1], this.motion, luma);
+      this.renderPass(encoder, this.pipelines[2], this.cut, [...luma, this.motion.createView()]);
+      this.renderPass(encoder, this.pipelines[3], this.disocclusion, [...luma, this.motion.createView()]);
+      this.nextId = nextId;
+    }
+    this.weights[0] = alpha;
+    device.queue.writeBuffer(this.uniforms, 0, this.weights);
+    this.renderPass(encoder, this.pipelines[4], this.context.getCurrentTexture(), [this.sampler, previousTexture,
+      nextTexture, this.motion.createView(), this.cut.createView(), {buffer:this.uniforms}, this.disocclusion.createView()]);
+    device.queue.submit([encoder.finish()]);
+    return true;
+  }
+
+  reset() {
+    this.previous?.close();
+    this.previous = undefined;
+    this.nextId = undefined;
+  }
+
+  destroy() {
+    this.reset();
+    this.context.unconfigure();
+    this.device.destroy();
+  }
+}

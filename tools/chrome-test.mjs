@@ -1,15 +1,18 @@
 import { spawn, spawnSync } from "node:child_process";
-import { readFile, writeFile } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { resolve } from "node:path";
 import { startFixture } from "./fixture-server.mjs";
+import { attachInterpolationBench, installInterpolationBenchTransport, startInterpolationBench } from "./interpolation-bench.mjs";
+import { inspectMatchedInterpolation } from "./interpolation-inspect.mjs";
 
 const [url = "http://127.0.0.1:18765/tools/local.html", mode = "probe", duration = "12"] = process.argv.slice(2);
 const chrome = process.env.DLSS_CHROME ?? "C:/Program Files/Google/Chrome/Application/chrome.exe";
 const monitorTest = mode === "monitor";
 const position = process.env.DLSS_TEST_POSITION;
 if (monitorTest && !/^-?\d+,-?\d+$/.test(position ?? "")) throw Error("Set DLSS_TEST_POSITION to x,y on the 4K display");
-const profile = resolve(".test", "chrome-pipe");
+const profile = resolve(".test", mode === "generation-proof" ? "chrome-generation-proof" : "chrome-pipe");
 const browser = spawn(chrome, [
   ...(monitorTest ? ["--window-position=" + position, "--window-size=1200,800"] : ["--headless=new"]),
   "--mute-audio", "--remote-debugging-pipe", "--enable-unsafe-extension-debugging",
@@ -68,11 +71,11 @@ const run = async (expression, contextId, userGesture = false) => {
   const {result, exceptionDetails} = await call("Runtime.evaluate", {
     expression, awaitPromise:true, returnByValue:true, contextId, userGesture
   }, tab);
-  if (exceptionDetails) throw Error(result.description ?? exceptionDetails.text);
+  if (exceptionDetails) throw Error(exceptionDetails.exception?.description ?? result.description ?? exceptionDetails.text);
   return result.value;
 };
 
-async function setPopup(extensionId, checked, output, compare, temporal, detail) {
+async function setPopup(extensionId, checked, output, compare, temporal, detail, frameGeneration) {
   const watchTab = tab;
   const {targetId} = await call("Target.createTarget", {
     url:"chrome-extension://" + extensionId + "/popup.html", background:true
@@ -103,7 +106,8 @@ async function setPopup(extensionId, checked, output, compare, temporal, detail)
       const comparison = document.querySelector("#compare:enabled");
       const history = document.querySelector("#temporal:enabled");
       const detailControl = document.querySelector("#detail:enabled");
-      if (!button || !selector || !comparison || !history || !detailControl) throw Error("Popup controls unavailable");
+      const generation = document.querySelector("#frame-generation:enabled");
+      if (!button || !selector || !comparison || !history || !detailControl || !generation) throw Error("Popup controls unavailable");
       const previousOutput = selector.value;
       const output = ${JSON.stringify(output)};
       if (output && output !== selector.value) {
@@ -113,12 +117,13 @@ async function setPopup(extensionId, checked, output, compare, temporal, detail)
       if (button.checked !== ${checked}) button.click();
       if (typeof ${compare} === "boolean" && comparison.checked !== ${compare}) comparison.click();
       if (typeof ${temporal} === "boolean" && history.checked !== ${temporal}) history.click();
+      if (typeof ${frameGeneration} === "boolean" && generation.checked !== ${frameGeneration}) generation.click();
       if (typeof ${detail} === "number" && Number(detailControl.value) !== ${detail}) {
         detailControl.value = String(${detail});
         detailControl.dispatchEvent(new Event("change", {bubbles:true}));
       }
       return { enabled:button.checked, output:selector.value, previousOutput, compare:comparison.checked,
-        temporal:history.checked, detail:Number(detailControl.value) };
+        temporal:history.checked, detail:Number(detailControl.value), frameGeneration:generation.checked };
     })()`);
   } finally {
     tab = watchTab;
@@ -187,6 +192,7 @@ try {
     }
     if (!contentReady) throw Error("YouTube did not present the requested video in " + contentTimeout + " seconds: " +
       await run('document.querySelector("#movie_player")?.className ?? document.title'));
+    if (monitorTest) await call("Page.bringToFront", {}, tab);
     const state = await run(`(() => {
       const player = document.querySelector("#movie_player");
       const video = document.querySelector("video");
@@ -250,7 +256,73 @@ try {
     console.log(JSON.stringify({frame}, null, 2));
   }
 
-  if (mode === "source-ladder") {
+  if (mode === "generation-proof") {
+    const result = await run(`(async () => {
+      const width = 256, height = 144;
+      const canvas = document.createElement("canvas"), sample = document.createElement("canvas");
+      canvas.width = sample.width = width;
+      canvas.height = sample.height = height;
+      const output = sample.getContext("2d", {willReadFrequently:true});
+      const renderer = await FrameInterpolator.create(canvas, error => console.error(error));
+      const texture = (x, y) => Math.round(126 + 39 * Math.sin(x / 3.4 + y / 9) +
+        36 * Math.cos(x / 5.3 + y / 2.9) + 19 * Math.sin(x / 11 - y / 5));
+      function picture(shift, fill) {
+        const image = output.createImageData(width, height);
+        for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+          const value = fill ?? texture(x - shift, y);
+          image.data.set([value,value,value,255], 4 * (y * width + x));
+        }
+        output.putImageData(image, 0, 0);
+        return new VideoFrame(sample, {timestamp:0});
+      }
+      function generated(next, a, b, alpha) {
+        if (!renderer.draw(next, a, b, alpha)) throw Error("Missing frame pair");
+        output.drawImage(canvas, 0, 0);
+        return output.getImageData(0, 0, width, height).data;
+      }
+      const start = picture(0), finish = picture(9);
+      renderer.remember(start, 1);
+      const first = generated(finish, 1, 2, 1 / 3), second = generated(finish, 1, 2, 2 / 3);
+      let warped = 0, blend = 0, difference = 0, count = 0;
+      for (let y = 24; y < height - 24; y++) for (let x = 24; x < width - 24; x++) {
+        const i = 4 * (y * width + x), expected = texture(x - 3, y);
+        warped += Math.abs(first[i] - expected);
+        blend += Math.abs(texture(x, y) * (2 / 3) + texture(x - 9, y) / 3 - expected);
+        difference += Math.abs(first[i] - second[i]);
+        count++;
+      }
+      const black = picture(0, 0), white = picture(0, 255);
+      renderer.remember(black, 3);
+      const cutBefore = generated(white, 3, 4, 0.33)[0], cutAfter = generated(white, 3, 4, 0.66)[0];
+      const field = picture(0, 230);
+      output.fillStyle = "#6b1414";
+      output.font = "bold 36px sans-serif";
+      output.fillText("ON SCREEN", 25, 84);
+      const titlePixels = output.getImageData(0, 0, width, height).data;
+      const title = new VideoFrame(sample, {timestamp:0});
+      renderer.remember(field, 5);
+      const titleDraw = generated(title, 5, 6, 0.6);
+      renderer.remember(title, 7);
+      const titleGone = generated(field, 7, 8, 0.6);
+      let titleError = 0, disappearanceError = 0, titleCount = 0;
+      for (let i = 0; i < titlePixels.length; i += 4) {
+        if (titlePixels[i + 1] > 95) continue;
+        titleError += Math.abs(titleDraw[i + 1] - titlePixels[i + 1]);
+        disappearanceError += Math.abs(titleGone[i + 1] - 230);
+        titleCount++;
+      }
+      for (const frame of [start, finish, black, white, field, title]) frame.close();
+      renderer.destroy();
+      return {warped:warped/count, blend:blend/count, difference:difference/count, cutBefore, cutAfter,
+        titleError:titleError/titleCount, disappearanceError:disappearanceError/titleCount};
+    })().catch(error => ({error:error.message ?? String(error)}))`, isolated.id);
+    console.log(JSON.stringify(result));
+    if (result.error) throw Error(result.error);
+    if (result.warped >= result.blend || result.difference < 5 || result.cutBefore > 5 || result.cutAfter < 250 ||
+        !(result.titleError < 4 && result.disappearanceError < 4)) {
+      throw Error("Motion interpolation, cut handling, or overlay protection failed");
+    }
+  } else if (mode === "source-ladder") {
     const qualities = [[144,"tiny"], [240,"small"], [360,"medium"], [480,"large"], [720,"hd720"], [1080,"hd1080"], [1440,"hd1440"]];
     let failed = false;
     for (const [height, quality] of qualities) {
@@ -318,6 +390,17 @@ try {
     if (failed) throw Error("Source resolution verification incomplete; inspect the individual measurements");
   } else if (monitorTest) {
     const compare = process.env.DLSS_TEST_COMPARE === "1";
+    const nativeCandidate = process.env.DLSS_TEST_INTERPOLATOR;
+    const measureAt = Number(process.env.DLSS_BENCH_START_AT);
+    const visualSeconds = Number(process.env.DLSS_BENCH_VISUAL_SECONDS ?? 0);
+    const frameGeneration = !nativeCandidate && process.env.DLSS_TEST_FRAME_GENERATION === "1";
+    if (nativeCandidate && !local && new URL(url).origin !== "https://www.youtube.com") {
+      throw Error("Use a supported YouTube watch page or the local fixture for candidate tests");
+    }
+    const verifyGenerationUi = process.env.DLSS_TEST_GENERATION_UI === "1";
+    const browserJitter = process.env.DLSS_TEST_BROWSER_JITTER === "1";
+    const stallTimeline = process.env.DLSS_TEST_TIMING_STALLS === "1" ? [2500, 6500, 10500] : [];
+    const transferFailureTimeline = process.env.DLSS_TEST_TRANSFER_FAILURES === "1" ? [3500, 8500, 13500] : [];
     const geometry = () => run(`(() => {
       const px = value => Math.round(value * devicePixelRatio);
       const v = document.querySelector("#movie_player video.html5-main-video");
@@ -338,7 +421,7 @@ try {
     console.log({window:await geometry()});
     verifyScreen(await geometry(), false);
     await run("chrome.storage.local.set(" + JSON.stringify({ enabled:false, output:"2160p",
-      compare, temporal:false, detailBoost:requestedDetail }) + ")", isolated.id);
+      compare, temporal:false, detailBoost:requestedDetail, frameGeneration }) + ")", isolated.id);
     const gpu = await call("SystemInfo.getInfo");
     console.log({renderer:gpu.gpu.auxAttributes?.glRenderer, gpuDevices:gpu.gpu.devices.map(d => d.deviceString)});
     const phases = ["windowed", "fullscreen", "fullscreen-alternate", "fullscreen-original"];
@@ -370,7 +453,8 @@ try {
           const v = document.querySelector("#movie_player video.html5-main-video");
           return v.videoWidth === 1920 && v.videoHeight === 1080 && !v.seeking && !v.paused &&
             v.readyState >= 3 && !v.closest(".ad-showing, .ad-interrupting") &&
-            ${dlss ? "!!lastShown && !overlay.hidden && lastShown.interframe" : "overlay.hidden"};
+            ${dlss ? "!!lastShown && !overlay.hidden && lastShown.interframe" : "overlay.hidden"} &&
+            ${dlss && frameGeneration ? "(generationInterval === 0 || !!generationRenderer || !!generationError)" : "true"};
         })()`, isolated.id);
         if (ready) break;
         if ([15, 65, 145].includes(i)) console.log({phase, waiting:await run(`(() => {
@@ -382,19 +466,103 @@ try {
         await delay(200);
       }
       if (!ready) throw Error(phase + " did not become ready: " + JSON.stringify(await run("metrics()", isolated.id)));
+      if (frameGeneration) {
+        const error = await run("generationError", isolated.id);
+        if (error) throw Error("Frame generation unavailable: " + error);
+      }
       await delay(1000);
       const bounds = await geometry();
       verifyScreen(bounds, phase !== "windowed");
+      let candidate;
+      if (dlss && nativeCandidate) {
+        const bridgeOrigin = "chrome-extension://" + id;
+        candidate = await startInterpolationBench(nativeCandidate, local ? undefined : bridgeOrigin);
+        fixtures.push(candidate);
+        let settings = {url:candidate.url, token:candidate.token};
+        if (!local) {
+          const {targetInfos} = await call("Target.getTargets", {filter:[{type:"iframe"}]});
+          const bridge = targetInfos.find(target => target.url === bridgeOrigin + "/bridge.html");
+          if (!bridge) throw Error("Could not find the authenticated DLSS bridge");
+          const {sessionId} = await call("Target.attachToTarget", {targetId:bridge.targetId, flatten:true});
+          const nonce = randomBytes(16).toString("hex");
+          const {exceptionDetails} = await call("Runtime.evaluate", {expression:
+            `(${installInterpolationBenchTransport.toString()})(${JSON.stringify({
+              ...settings, nonce, parentOrigin:"https://www.youtube.com"
+            })})`}, sessionId);
+          if (exceptionDetails) throw Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
+          settings = {nonce, bridgeOrigin};
+        }
+        await run(`globalThis.interpolationCandidate = (${attachInterpolationBench.toString()})(${JSON.stringify(settings)})`, isolated.id);
+        await delay(2000);
+      }
+      if (Number.isFinite(measureAt)) {
+        const at = await run(`new Promise(resolve => {
+          const timer = setInterval(() => {
+            if (video.currentTime >= ${measureAt}) { clearInterval(timer); resolve(video.currentTime); }
+          }, 10);
+        })`, isolated.id);
+        if (at > measureAt + 0.5) throw Error("Interpolation test missed the fixed sample timestamp");
+      }
+      if (dlss && transferFailureTimeline.length) {
+        const bridgeUrl = "chrome-extension://" + id + "/bridge.html";
+        const {targetInfos} = await call("Target.getTargets", {filter:[{type:"iframe"}]});
+        const bridge = targetInfos.find(target => target.url === bridgeUrl);
+        if (!bridge) throw Error("Could not find the loopback bridge for failure injection");
+        const {sessionId} = await call("Target.attachToTarget", {targetId:bridge.targetId, flatten:true});
+        const {exceptionDetails} = await call("Runtime.evaluate", {expression:`(() => {
+          const send = window.fetch;
+          const remaining = ${JSON.stringify(transferFailureTimeline)};
+          const started = performance.now();
+          window.fetch = async (...args) => {
+            const fail = performance.now() - started >= remaining[0];
+            if (fail) remaining.shift();
+            const response = await send(...args);
+            if (!fail) return response;
+            await response.body?.cancel();
+            throw new TypeError("Simulated loss of an encoded frame response");
+          };
+        })()`}, sessionId);
+        if (exceptionDetails) throw Error(exceptionDetails.text);
+      }
       await run(`(() => {
         clearStats();
+        globalThis.interpolationCandidate?.clearSample();
         const v = document.querySelector("#movie_player video.html5-main-video");
         const start = v.getVideoPlaybackQuality(), at = v.currentTime, wall = performance.now();
+        const stalls = ${JSON.stringify(stallTimeline)};
+        const presentFrame = presentQueuedFrame;
+        if (stalls.length) presentQueuedFrame = (now, urgent) => {
+          if (!stalls.some(at => now - wall >= at && now - wall < at + 280)) presentFrame(now, urgent);
+        };
+        const copyFrame = VideoFrame.prototype.copyTo;
+        const receiveResponse = receive;
+        const activeDecoder = session?.decoder;
+        if (${browserJitter} && ${dlss}) {
+          VideoFrame.prototype.copyTo = async function (...args) {
+            const copied = await copyFrame.apply(this, args);
+            const sequence = Math.round(this.timestamp / (1000000 * 1001 / 24000));
+            const jitter = sequence % 19 < 4 ? 45 : 6;
+            await new Promise(resolve => setTimeout(resolve, jitter));
+            return copied;
+          };
+          receive = result => {
+            const slot = result.id % 19;
+            const jitter = result.avcPacket ? (slot < 5 ? 38 : 5) :
+              result.decodedFrame ? (slot < 5 ? 28 : 4) : 0;
+            if (jitter) setTimeout(() => receiveResponse(result), jitter);
+            else receiveResponse(result);
+          };
+          if (activeDecoder) activeDecoder.deliver = receive;
+        }
+        if (${browserJitter} && ${dlss}) setDebugOpen(true);
         const gaps = [], refresh = [], originalGaps = [];
         const invalid = () => document.hidden || v.seeking || v.paused ||
           v.videoWidth !== 1920 || v.videoHeight !== 1080 || !!v.closest(".ad-showing,.ad-interrupting");
         let interrupted = false;
-        let seen = overlay.hidden ? undefined : lastShown?.id;
-        let count = 0, previous, lastTick, tick, hiddenTicks = 0, sourceTick, lastSource;
+        const presentation = () => globalThis.interpolationCandidate ? interpolationCandidate.presentation() :
+          ${frameGeneration} && !generatedCanvas.hidden ? generatedMedia : lastShown?.media;
+        let seen = overlay.hidden ? undefined : presentation();
+        let count = 0, previous, lastTick, tick, hiddenTicks = 0, sourceTick, lastSource, lastMedia, rewinds = 0;
         function observeSource(_, meta) {
           if (lastSource !== undefined) originalGaps.push(meta.expectedDisplayTime - lastSource);
           lastSource = meta.expectedDisplayTime;
@@ -405,10 +573,12 @@ try {
           if (invalid()) interrupted = true;
           if (lastTick !== undefined) refresh.push(now - lastTick);
           lastTick = now;
-          if (overlay.hidden) hiddenTicks++;
-          else if (lastShown && lastShown.id !== seen) {
+          if (overlay.hidden || presentation() === undefined) hiddenTicks++;
+          else if (lastShown && presentation() !== seen) {
             if (previous !== undefined) gaps.push(now - previous);
-            previous = now; seen = lastShown.id; count++;
+            if (presentation() < lastMedia) rewinds++;
+            lastMedia = presentation();
+            previous = now; seen = lastMedia; count++;
           }
           tick = requestAnimationFrame(observe);
         }
@@ -416,24 +586,91 @@ try {
         globalThis.finishMonitorSample = () => {
           cancelAnimationFrame(tick);
           v.cancelVideoFrameCallback(sourceTick);
+          presentQueuedFrame = presentFrame;
+          VideoFrame.prototype.copyTo = copyFrame;
+          receive = receiveResponse;
+          if (session?.decoder) session.decoder.deliver = receiveResponse;
+          if (${browserJitter} && ${dlss}) setDebugOpen(false);
           const end = v.getVideoPlaybackQuality(), seconds = (performance.now() - wall) / 1000;
           return {seconds, interrupted, startTime:at, mediaSeconds:v.currentTime - at, originalGapMs:summary(originalGaps),
             sourceFrames:end.totalVideoFrames - start.totalVideoFrames,
             sourceDrops:end.droppedVideoFrames - start.droppedVideoFrames, observedFps:count / seconds,
             gapMs:summary(gaps), rafMs:summary(refresh), canvasOptions:display.getContextAttributes(),
-            gapsOver50ms:gaps.filter(x => x > 50.5).length, hiddenTicks,
-            playback:metrics()};
+            gapsOver25ms:gaps.filter(x => x > 25).length,
+            gapsOver50ms:gaps.filter(x => x > 50.5).length, hiddenTicks, rewinds,
+            playback:metrics(), candidate:globalThis.interpolationCandidate?.stats()};
         };
       })()`, isolated.id);
       await delay(1000 * Number(duration));
       const sample = await run("finishMonitorSample()", isolated.id);
+      if (candidate) {
+        sample.candidateServer = candidate.stats();
+        sample.backend = nativeCandidate;
+      } else if (frameGeneration) sample.backend = "webgpu";
       const endBounds = await geometry();
       verifyScreen(endBounds, phase !== "windowed");
       if ([bounds, endBounds].some(b => b.input[0] !== 1920 || b.input[1] !== 1080) ||
           sample.interrupted || sample.mediaSeconds < sample.seconds * 0.95 || !sample.sourceFrames) {
+        console.log(JSON.stringify({phase, bounds, endBounds, valid:false, ...sample}));
         throw Error(phase + " lost 1080p playback during measurement");
       }
       console.log(JSON.stringify({phase, bounds, ...sample}));
+      if (candidate) {
+        if (!sample.candidate?.drawn || sample.candidate.error || sample.candidateServer.failure)
+          throw Error(sample.candidate?.error || sample.candidateServer.failure || "Candidate presented no frames");
+      }
+      if (visualSeconds && (candidate || frameGeneration)) {
+        const result = await run(`(${inspectMatchedInterpolation.toString()})(globalThis.interpolationCandidate, ${visualSeconds})`, isolated.id);
+        if (!result.samples.length || result.error) {
+          throw Error(result.error || "The visual check found no matched interpolation frames");
+        }
+        const directory = candidate ? ".test/fg-ab-tools/anime-visual" : ".test/fg-ab-tools/anime-webgpu-guard";
+        await mkdir(directory, {recursive:true});
+        const samples = await Promise.all(result.samples.map(async ({image, ...metadata}, index) => {
+          const path = `${directory}/sample-${index + 1}.png`;
+          await writeFile(path, Buffer.from(image.slice(image.indexOf(",") + 1), "base64"));
+          return {...metadata, path};
+        }));
+        await writeFile(`${directory}/samples.json`, JSON.stringify({...result, samples}, null, 2));
+        console.log(JSON.stringify({visualMatches:result.considered, error:result.error, samples}));
+      }
+      if (candidate) {
+        await run("interpolationCandidate.close(); delete globalThis.interpolationCandidate", isolated.id);
+      }
+      if (dlss && frameGeneration) {
+        const {sourceFps, generatedFrames} = sample.playback;
+        if (sourceFps < 30 ? generatedFrames < sample.seconds * 15 : generatedFrames !== 0) {
+          throw Error(phase + " frame generation did not match the source cadence");
+        }
+      }
+      if (sample.rewinds || (stallTimeline.length && (sample.playback.fallbacks < stallTimeline.length ||
+          sample.playback.recoveries !== sample.playback.fallbacks || sample.playback.abortedHandoffs))) {
+        throw Error(phase + " failed forward-only DLSS recovery");
+      }
+      if (dlss && transferFailureTimeline.length && (sample.playback.transportDrops < transferFailureTimeline.length ||
+          sample.playback.lastFallbackReason === "Helper error" || !sample.playback.interframe)) {
+        throw Error(phase + " did not recover from the dropped frame responses");
+      }
+      if (dlss && frameGeneration && verifyGenerationUi && sample.playback.generatedFrames) {
+        const count = sample.playback.generatedFrames;
+        const target = await run("(video.currentTime = video.currentTime - 6)", isolated.id, true);
+        let resumed = false;
+        for (let i = 0; i < 40 && !resumed; i++) {
+          resumed = await run(`!video.seeking && stats.generated >= ${count + 6} && lastShown?.media >= ${target - 0.1} &&
+            lastShown.media < ${target + 4} && comparison.hidden === !${phaseCompare}`, isolated.id);
+          if (!resumed) await delay(100);
+        }
+        if (!resumed) throw Error("Frame generation did not resume in order after seeking");
+        const popup = await setPopup(id, true, "2160p", phaseCompare, false, requestedDetail, false);
+        if (popup.frameGeneration) throw Error("Frame generation toggle did not turn off");
+        let plainDlss = false;
+        for (let i = 0; i < 40 && !plainDlss; i++) {
+          plainDlss = await run("!generationEnabled && generatedCanvas.hidden && !overlay.hidden && !!lastShown?.interframe", isolated.id);
+          if (!plainDlss) await delay(100);
+        }
+        if (!plainDlss) throw Error("DLSS did not resume after disabling generation");
+        console.log(JSON.stringify({phase, seekResumed:resumed, frameGenerationOff:!popup.frameGeneration, plainDlss}));
+      }
     }
   } else if (mode === "stream-ui") {
     const output = process.env.DLSS_TEST_OUTPUT ?? "1440p";
@@ -550,6 +787,10 @@ try {
       lastShown.wall -= maxPictureGap + 10;
       sendLate();
       const fellBack = overlay.hidden && keepOriginal && status === originalPlaybackStatus;
+      fallBackForPlayback(undefined, "Helper error");
+      const backedOffAfterError = recoveryDelay > initialRecoveryDelay;
+      fallBackForPlayback();
+      const promptlyRetriesTiming = recoveryAfter - performance.now() <= minWarmupTime;
       const stayedOriginal = !readyToRecover({mediaTime:media}, base + 10000) && overlay.hidden;
       reset({type:"resize"});
       const survivedResize = keepOriginal && !readyToRecover({mediaTime:media}, base + 12000);
@@ -563,13 +804,14 @@ try {
       reset({type:"loadstart"});
       const newSourceClearedQuality = !slowSource;
       enabled = false;
-      return {playing:!video.paused, earlyFrames, qualified, oldPictureDropped, keptAfterLate, fellBack, stayedOriginal,
+      return {playing:!video.paused, earlyFrames, qualified, oldPictureDropped, keptAfterLate, fellBack,
+        backedOffAfterError, promptlyRetriesTiming, stayedOriginal,
         survivedResize, earlyRecovery, qualifiedAgain, seekKeptQuality, newSourceClearedQuality,
         clearedOnReset:!keepOriginal && overlay.hidden};
     })()`, isolated.id);
     if (!result.playing || result.earlyFrames.some(Boolean) || result.earlyRecovery.some(Boolean) ||
-        !["qualified", "oldPictureDropped", "keptAfterLate", "fellBack", "stayedOriginal", "survivedResize", "qualifiedAgain", "seekKeptQuality",
-          "newSourceClearedQuality", "clearedOnReset"]
+        !["qualified", "oldPictureDropped", "keptAfterLate", "fellBack", "backedOffAfterError", "promptlyRetriesTiming",
+          "stayedOriginal", "survivedResize", "qualifiedAgain", "seekKeptQuality", "newSourceClearedQuality", "clearedOnReset"]
           .every(key => result[key])) throw Error("Frame timing regression: " + JSON.stringify(result));
     console.log(JSON.stringify({timing:result}, null, 2));
   } else if (mode === "debug-ui") {
@@ -883,5 +1125,5 @@ try {
   }
 } finally {
   await call("Browser.close").catch(() => browser.kill());
-  for (const fixture of fixtures) fixture.close();
+  for (const fixture of fixtures) await fixture.close();
 }

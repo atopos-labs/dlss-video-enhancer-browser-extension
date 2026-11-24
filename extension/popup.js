@@ -2,6 +2,8 @@ const toggle = document.querySelector("#enable");
 const outputSelect = document.querySelector("#output");
 const compare = document.querySelector("#compare");
 const temporal = document.querySelector("#temporal");
+const generation = document.querySelector("#frame-generation");
+const generationStatus = document.querySelector("#generation-status");
 const detail = document.querySelector("#detail");
 const status = document.querySelector("#status");
 const timing = document.querySelector("#timing");
@@ -11,7 +13,8 @@ const debugReport = document.querySelector("#debug-report");
 const copyDebug = document.querySelector("#copy-debug");
 const copyStatus = document.querySelector("#copy-status");
 let latestSnapshot;
-const settings = await chrome.storage.local.get({ enabled: false, output: defaultOutput, compare: false, temporal: false, detailBoost: false });
+const settings = await chrome.storage.local.get({ enabled: false, output: defaultOutput, compare: false, temporal: false,
+  detailBoost: false, frameGeneration: false });
 outputSelect.add(new Option("Auto (up to 4K)", autoOutput));
 for (const [value, { label }] of outputProfiles) outputSelect.add(new Option(label, value));
 outputSelect.value = settings.output === autoOutput || outputProfiles.has(settings.output) ? settings.output : defaultOutput;
@@ -24,6 +27,9 @@ compare.addEventListener("change", () => chrome.storage.local.set({ compare: com
 temporal.checked = settings.temporal;
 temporal.disabled = false;
 temporal.addEventListener("change", () => chrome.storage.local.set({ temporal: temporal.checked }));
+generation.checked = settings.frameGeneration;
+generation.disabled = false;
+generation.addEventListener("change", () => chrome.storage.local.set({ frameGeneration: generation.checked }));
 detail.value = String(detailLevel(settings.detailBoost));
 detail.disabled = false;
 detail.addEventListener("change", () => chrome.storage.local.set({ detailBoost: Number(detail.value) }));
@@ -46,14 +52,19 @@ async function refresh() {
         "Showing the original. Pause to compare a DLSS frame." : report.status;
     timing.hidden = !report.playing || !report.transportMs || !report.nativeMs;
     if (!timing.hidden) {
-      const fps = report.sourceFps ? `${report.recentFps.toFixed(1)} of ${report.sourceFps.toFixed(1)} FPS displayed` :
+      const fps = report.generationEnabled && report.generatedFrames && report.sourceFps ?
+        `${report.recentOutputFps.toFixed(1)} FPS displayed · ${report.sourceFps.toFixed(1)} FPS source` :
+        report.sourceFps ? `${report.recentFps.toFixed(1)} of ${report.sourceFps.toFixed(1)} FPS displayed` :
         `${report.recentFps.toFixed(1)} FPS displayed`;
       const target = report.outputChoice === autoOutput ? "Auto → " + report.output + " · " : "";
       timing.textContent = target + fps + " · " +
         (report.streaming ? "Hardware stream · " : "") + "Transfer " +
         Math.round(report.transportMs.median) + " ms · Helper " + Math.round(report.nativeMs.median) + " ms" +
-        (report.mediaClockLagMs ? " · Picture lag " + Math.round(report.mediaClockLagMs.median) + " ms" : "");
+        ((report.outputLagMs ?? report.mediaClockLagMs) ? " · Picture lag " +
+          Math.round((report.outputLagMs ?? report.mediaClockLagMs).median) + " ms" : "");
     }
+    generationStatus.hidden = !report.generationEnabled || report.status === "Disabled";
+    generationStatus.textContent = report.generationStatus ?? "";
     history.hidden = !report.temporal || report.status === "Disabled";
     if (!history.hidden) {
       history.textContent = report.temporalSupported === false ? "Update the helper to use temporal DLSS." :
@@ -65,6 +76,7 @@ async function refresh() {
   } catch {
     status.textContent = "Open a YouTube watch page to use DLSS.";
     timing.hidden = true;
+    generationStatus.hidden = true;
     history.hidden = true;
     latestSnapshot = undefined;
     copyDebug.disabled = true;

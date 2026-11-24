@@ -5,6 +5,7 @@
 const sources = new Map([
   ["?foreign", "http://127.0.0.1:18766/local-test.mp4"],
   ["?24", "/local-24fps.mp4"],
+  ["?24bench", "/fg-bench.mp4"],
   ["?60", "/local-60fps.mp4"]
 ]);
 document.querySelector("video").src = sources.get(location.search) ?? "/local-test.mp4";

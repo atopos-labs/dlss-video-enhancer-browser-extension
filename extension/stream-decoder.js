@@ -75,9 +75,10 @@ class StreamDecoder {
 }
 
 class InterframeDecoder extends StreamDecoder {
-  constructor(deliver, fallback, requestKey) {
+  constructor(deliver, fallback, requestKey, gapDeadline) {
     super(deliver, fallback);
     this.requestKey = requestKey;
+    this.gapDeadline = gapDeadline;
     this.packets = new Map();
     this.lastInput = 0;
     this.awaitingKey = true;
@@ -117,19 +118,19 @@ class InterframeDecoder extends StreamDecoder {
   }
 
   watchGap() {
-    if (!this.packets.size) {
-      clearTimeout(this.gapTimer);
+    if (this.gapTimer !== undefined && this.packets.size && this.gapAfterInput === this.lastInput) return;
+    clearTimeout(this.gapTimer);
+    this.gapTimer = undefined;
+    if (!this.packets.size) return;
+    // Once a reference arrives, any remaining hole is a different gap.
+    this.gapAfterInput = this.lastInput;
+    this.gapTimer = setTimeout(() => {
       this.gapTimer = undefined;
-    } else if (this.gapTimer === undefined) {
-      // Concurrent loopback responses may finish a little out of order.
-      this.gapTimer = setTimeout(() => {
-        this.gapTimer = undefined;
-        for (const id of this.packets.keys()) this.drop(id);
-        this.packets.clear();
-        this.awaitingKey = true;
-        this.requestKey();
-      }, 28);
-    }
+      for (const id of this.packets.keys()) this.drop(id);
+      this.packets.clear();
+      this.awaitingKey = true;
+      this.requestKey();
+    }, this.gapDeadline);
   }
 
   watchDecoder() {

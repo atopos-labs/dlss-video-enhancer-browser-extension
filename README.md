@@ -48,6 +48,7 @@ At 4K output, a 1080p source uses DLSS **Performance** mode and a 1440p source u
 - **Compare original and DLSS** puts the original on the left and the processed picture on the right. Drag the divider or focus it and use the arrow keys. Pause and select **2× zoom** to inspect fine detail.
 - **Detail boost** applies optional sharpening after DLSS. **Standard** and **Strong** increase edge contrast. Choose **Off** to compare the base reconstruction.
 - **Temporal DLSS (experimental)** estimates motion between decoded frames and reuses frame history. It defaults to off because it reduced fidelity in the project’s moving-reference test.
+- **Frame generation (60 FPS)** is off by default. Enable it alongside DLSS Super Resolution to target 60 FPS for source video below 30 FPS. It uses Chrome WebGPU optical flow between adjacent DLSS-upscaled frames and needs a hardware WebGPU adapter and H.264 hardware streaming. The original side of the comparison stays at the source cadence. The mode buffers up to one additional source interval for typical film rates, increasing picture lag against YouTube’s original audio.
 
 ## Debug stats
 
@@ -61,10 +62,11 @@ When the processed picture expires, playback returns to the original. DLSS retri
 | Browser frames / dropped | Chrome’s counters for the source video. The capture, stale and helper drop counters track where the extension skips work. |
 | Capture / transfer / decode / helper queue / native helper | Compare the time spent capturing source frames, moving packets, decoding H.264, waiting for the helper and processing frames. Each row shows the median, 95th percentile and sample count. |
 | Media clock lag | How far the processed frame’s timestamp trails YouTube’s playback clock when the extension draws it. |
+| Output FPS / generated frames | When generation is enabled, the total draw rate and the number of intermediate pictures drawn. Hard cuts can hold an endpoint to avoid blending two scenes. |
 
 Click the badge again to close the report, or press **Escape** while the badge or report has focus. To share a playback problem, reproduce it and select **Debug stats → Copy stats as JSON** in the extension popup. Include the snapshot, GPU model and whether the video was fullscreen in your issue.
 
-For 4K hardware streaming, **NVENC mode** confirms whether the visible frame came from the asynchronous encoder. **Startup** skips count frames held back while initializing the helper. **Capture deadline** counts frames that were already too old to send after capture.
+For 4K hardware streaming, **NVENC mode** confirms whether the visible frame came from the asynchronous encoder. **Startup** skips count frames held back while initializing the helper. **Capture deadline** counts frames that were already too old to send after capture. **Transport drops** counts missed loopback responses. The timing report separates cross-process messaging, local HTTP and decoding.
 
 ## Measured performance
 
@@ -74,9 +76,11 @@ On an **RTX 4060 Laptop GPU**, version 0.13.0 passed 12 source-to-output combina
 |---|---|---:|---:|
 | 1080p23.976 → 4K | v0.12.1, fullscreen on a 4K 60 Hz monitor, divider on, 20 s | 23.99 | 72.5 ms |
 | 1080p60 → 4K | v0.12.0, headless Chrome, divider on, two 30 s runs | 57.22 and 59.22 | 51 and 55 ms |
-| 1080p23.976 → 4K | v0.14.7, external 4K monitor, divider on, 24 s | 23.91 | 88.6 ms |
+| 1080p23.976 → 4K | v0.14.8, fullscreen on external 4K monitor, divider on, 25 s | 23.98 | 77.9 ms |
+| 1080p60 → 4K | v0.14.8, fullscreen on external 4K monitor, divider on, 24 s | 59.56 | 91.6 ms |
+| 1080p23.976 → 4K with frame generation | v0.15.0, YouTube fullscreen on external 4K monitor, divider on, 24 s | 59.68 | 145.8 ms |
 
-FPS counts processed pictures drawn by Chrome. Super Resolution follows the source frame rate. A 24 FPS video still has 24 distinct source frames per second. The measurements cover individual clips and hardware configurations. [Full verification report and reproduction commands](VERIFICATION.md)
+FPS counts pictures drawn by Chrome. Super Resolution follows the source frame rate. Frame generation adds intermediate pictures between those frames. The measurements cover individual clips and hardware configurations. [Full verification report and reproduction commands](VERIFICATION.md)
 
 ## How it works
 
