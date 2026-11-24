@@ -94,6 +94,12 @@ $env:DLSS_TEST_STEADY = '1'
 $env:DLSS_TEST_DETAIL = '2'
 node tools/chrome-test.mjs 'https://www.youtube.com/watch?v=aqz-KE-bpKQ&t=30' live-compare 30
 node tools/chrome-test.mjs 'https://www.youtube.com/watch?v=sPyd8I220GI&t=30' live-compare 15
+
+# Visible, muted test on the external 4K monitor to the left of this laptop.
+# Adjust the window origin for another monitor layout.
+$env:DLSS_TEST_POSITION = '-1800,80'
+$env:DLSS_TEST_COMPARE = '1'
+node tools/chrome-test.mjs 'https://www.youtube.com/watch?v=sPyd8I220GI&t=30' monitor 15
 ```
 
 The Chrome harness uses a dedicated profile under `.test` and mutes its browser audio. Set `$env:DLSS_CHROME` to an alternate Chrome executable path when needed. Register the ID printed by the harness if Chrome reports a missing host. In an ordinary YouTube tab, select the extension’s isolated world in DevTools and evaluate `metrics()` for counters and timing percentiles or `clearStats()` to start a new measurement.

@@ -6,9 +6,13 @@ import { startFixture } from "./fixture-server.mjs";
 
 const [url = "http://127.0.0.1:18765/tools/local.html", mode = "probe", duration = "12"] = process.argv.slice(2);
 const chrome = process.env.DLSS_CHROME ?? "C:/Program Files/Google/Chrome/Application/chrome.exe";
+const monitorTest = mode === "monitor";
+const position = process.env.DLSS_TEST_POSITION;
+if (monitorTest && !/^-?\d+,-?\d+$/.test(position ?? "")) throw Error("Set DLSS_TEST_POSITION to x,y on the 4K display");
 const profile = resolve(".test", "chrome-pipe");
 const browser = spawn(chrome, [
-  "--headless=new", "--mute-audio", "--remote-debugging-pipe", "--enable-unsafe-extension-debugging",
+  ...(monitorTest ? ["--window-position=" + position, "--window-size=1200,800"] : ["--headless=new"]),
+  "--mute-audio", "--remote-debugging-pipe", "--enable-unsafe-extension-debugging",
   "--autoplay-policy=no-user-gesture-required", "--no-first-run",
   "--user-data-dir=" + profile, "about:blank"
 ], { stdio: ["ignore", "ignore", "inherit", "pipe", "pipe"], windowsHide: true });
@@ -35,6 +39,9 @@ browser.stdio[4].on("data", chunk => {
       realms.set(message.sessionId, contexts);
     }
     if (message.method === "Runtime.executionContextsCleared") realms.delete(message.sessionId);
+    if (message.method === "Runtime.executionContextDestroyed") {
+      realms.get(message.sessionId)?.delete(message.params.executionContextId);
+    }
     if (message.method === "Network.responseReceived" &&
         new URL(message.params.response.url).pathname === "/api/timedtext") {
       captionRequests.push(message.params.response.status);
@@ -121,6 +128,7 @@ try {
   ({sessionId:tab} = await call("Target.attachToTarget", {targetId, flatten:true}));
   await call("Runtime.enable", {}, tab);
   await call("Network.enable", {}, tab);
+  if (monitorTest) await call("Page.bringToFront", {}, tab);
   await call("Page.navigate", {url}, tab);
   let isolated;
   for (let i = 0; i < 50; i++) {
@@ -132,21 +140,38 @@ try {
   if (process.env.DLSS_TEST_FIXED_DELAY === "1") await run("updateStreamDelay = () => {}", isolated.id);
   if (!local) {
     let contentReady = false;
-    for (let elapsed = 0; elapsed < 60; elapsed++) {
+    const contentTimeout = monitorTest ? 150 : 60;
+    for (let elapsed = 0; elapsed < contentTimeout; elapsed++) {
       contentReady = await run(`(() => {
         const p = document.querySelector("#movie_player");
         const v = p?.querySelector("video");
         if (p?.matches(".ad-showing, .ad-interrupting")) {
-          const skip = p.querySelector(".ytp-skip-ad-button, .ytp-ad-skip-button-modern, .ytp-ad-skip-button");
-          if (skip?.getClientRects().length && !skip.disabled) skip.click();
+          if (v?.paused && !document.hidden) { v.muted = true; v.play().catch(() => {}); }
+          const skip = [...p.querySelectorAll(".ytp-skip-ad-button, .ytp-ad-skip-button-modern, .ytp-ad-skip-button")]
+            .find(button => button.checkVisibility() && !button.disabled);
+          skip?.click();
           return false;
         }
         return p && v?.readyState >= 2;
       })()`);
       if (contentReady) break;
+      if (monitorTest && elapsed === 30) {
+        console.log({waitingForVideo:await run(`(() => {
+          const p=document.querySelector("#movie_player"), v=p?.querySelector("video");
+          return {ad:p?.matches(".ad-showing,.ad-interrupting"), hidden:document.hidden,
+            readyState:v?.readyState, paused:v?.paused, time:v?.currentTime};
+        })()`)});
+      }
+      if (monitorTest && elapsed === 60 && await run(`(() => {
+        const p = document.querySelector("#movie_player");
+        return p?.matches(".ad-showing,.ad-interrupting") && p.querySelector("video")?.currentTime < 0.1;
+      })()`)) {
+        await call("Page.reload", {}, tab);
+        await delay(1500);
+      }
       await delay(1000);
     }
-    if (!contentReady) throw Error("YouTube did not present the requested video within 60 seconds: " +
+    if (!contentReady) throw Error("YouTube did not present the requested video in " + contentTimeout + " seconds: " +
       await run('document.querySelector("#movie_player")?.className ?? document.title'));
     const state = await run(`(() => {
       const player = document.querySelector("#movie_player");
@@ -166,6 +191,10 @@ try {
     await delay(1500);
   }
   let frame;
+  const {frameTree} = await call("Page.getFrameTree", {}, tab);
+  isolated = [...(realms.get(tab)?.values() ?? [])].find(context =>
+    context.name === "DLSS for YouTube" && context.auxData?.frameId === frameTree.frame.id);
+  if (!isolated) throw Error("Main-frame extension context unavailable after navigation");
   if (mode === "cadence") {
     const cadence = await run(`new Promise(resolve => {
       const video = document.querySelector("video");
@@ -206,7 +235,120 @@ try {
     console.log(JSON.stringify({frame}, null, 2));
   }
 
-  if (mode === "stream-ui") {
+  if (monitorTest) {
+    const compare = process.env.DLSS_TEST_COMPARE === "1";
+    const geometry = () => run(`(() => {
+      const px = value => Math.round(value * devicePixelRatio);
+      const v = document.querySelector("#movie_player video.html5-main-video");
+      const rect = v.getBoundingClientRect();
+      return { videoId:new URL(location.href).searchParams.get("v"),
+        screen:[px(screen.width), px(screen.height)], viewport:[px(innerWidth), px(innerHeight)],
+        player:[px(rect.width), px(rect.height)], input:[v.videoWidth,v.videoHeight],
+        dpr:devicePixelRatio, fullscreen:!!document.fullscreenElement, visible:!document.hidden };
+    })()`);
+    function verifyScreen(bounds, fullscreen) {
+      const is4k = size => Math.abs(size[0] - 3840) <= 3 && Math.abs(size[1] - 2160) <= 3;
+      if (bounds.videoId !== new URL(url).searchParams.get("v")) throw Error("The test video changed");
+      if (!bounds.visible || !is4k(bounds.screen) || bounds.fullscreen !== fullscreen ||
+          (fullscreen && (!is4k(bounds.viewport) || !is4k(bounds.player)))) {
+        throw Error("4K monitor geometry check failed: " + JSON.stringify(bounds));
+      }
+    }
+    console.log({window:await geometry()});
+    verifyScreen(await geometry(), false);
+    await run("chrome.storage.local.set(" + JSON.stringify({ enabled:false, output:"2160p",
+      compare, temporal:false, detailBoost:requestedDetail }) + ")", isolated.id);
+    const gpu = await call("SystemInfo.getInfo");
+    console.log({renderer:gpu.gpu.auxAttributes?.glRenderer, gpuDevices:gpu.gpu.devices.map(d => d.deviceString)});
+    for (const phase of ["windowed", "fullscreen", "fullscreen-alternate", "fullscreen-original"]) {
+      console.log({starting:phase});
+      await call("Page.bringToFront", {}, tab);
+      const fullscreen = phase !== "windowed";
+      if (fullscreen && !await run("!!document.fullscreenElement")) {
+        await run('document.querySelector("#movie_player").requestFullscreen()', undefined, true);
+        for (let i = 0; i < 20 && !await run("!!document.fullscreenElement"); i++) await delay(100);
+        verifyScreen(await geometry(), true);
+      } else if (!fullscreen && await run("!!document.fullscreenElement")) await run("document.exitFullscreen()");
+      const dlss = phase !== "fullscreen-original";
+      const phaseCompare = phase === "fullscreen-alternate" ? !compare : compare;
+      await run("chrome.storage.local.set(" + JSON.stringify({enabled:dlss, compare:phaseCompare}) + ")", isolated.id);
+      await run(`(() => {
+        const v = document.querySelector("#movie_player video.html5-main-video");
+        if (!v.seeking && Math.abs(v.currentTime - 30) > 8) v.currentTime = v.duration > 65 ? 30 : 0.5;
+        v.play().catch(() => {});
+      })()`, undefined, true);
+      let ready = false;
+      for (let i = 0; i < 180; i++) {
+        ready = await run(`(() => {
+          const v = document.querySelector("#movie_player video.html5-main-video");
+          return v.videoWidth === 1920 && v.videoHeight === 1080 && !v.seeking && !v.paused &&
+            v.readyState >= 3 && !v.closest(".ad-showing, .ad-interrupting") &&
+            ${dlss ? "!!lastShown && !overlay.hidden && lastShown.interframe" : "overlay.hidden"};
+        })()`, isolated.id);
+        if (ready) break;
+        if ([15, 65, 145].includes(i)) console.log({phase, waiting:await run(`(() => {
+          const p=document.querySelector("#movie_player"), v=p?.querySelector(".html5-main-video");
+          return {hidden:document.hidden, path:location.pathname, time:v?.currentTime, paused:v?.paused,
+            seeking:v?.seeking, readyState:v?.readyState, size:[v?.videoWidth,v?.videoHeight],
+            state:p?.getPlayerState?.(), ad:p?.matches(".ad-showing,.ad-interrupting")};
+        })()`), extension:await run("status", isolated.id)});
+        await delay(200);
+      }
+      if (!ready) throw Error(phase + " did not become ready: " + JSON.stringify(await run("metrics()", isolated.id)));
+      await delay(1000);
+      const bounds = await geometry();
+      verifyScreen(bounds, phase !== "windowed");
+      await run(`(() => {
+        clearStats();
+        const v = document.querySelector("#movie_player video.html5-main-video");
+        const start = v.getVideoPlaybackQuality(), at = v.currentTime, wall = performance.now();
+        const gaps = [], refresh = [], originalGaps = [];
+        const invalid = () => document.hidden || v.seeking || v.paused ||
+          v.videoWidth !== 1920 || v.videoHeight !== 1080 || !!v.closest(".ad-showing,.ad-interrupting");
+        let interrupted = false;
+        let seen = overlay.hidden ? undefined : lastShown?.id;
+        let count = 0, previous, lastTick, tick, hiddenTicks = 0, sourceTick, lastSource;
+        function observeSource(_, meta) {
+          if (lastSource !== undefined) originalGaps.push(meta.expectedDisplayTime - lastSource);
+          lastSource = meta.expectedDisplayTime;
+          sourceTick = v.requestVideoFrameCallback(observeSource);
+        }
+        sourceTick = v.requestVideoFrameCallback(observeSource);
+        function observe(now) {
+          if (invalid()) interrupted = true;
+          if (lastTick !== undefined) refresh.push(now - lastTick);
+          lastTick = now;
+          if (overlay.hidden) hiddenTicks++;
+          else if (lastShown && lastShown.id !== seen) {
+            if (previous !== undefined) gaps.push(now - previous);
+            previous = now; seen = lastShown.id; count++;
+          }
+          tick = requestAnimationFrame(observe);
+        }
+        tick = requestAnimationFrame(observe);
+        globalThis.finishMonitorSample = () => {
+          cancelAnimationFrame(tick);
+          v.cancelVideoFrameCallback(sourceTick);
+          const end = v.getVideoPlaybackQuality(), seconds = (performance.now() - wall) / 1000;
+          return {seconds, interrupted, startTime:at, mediaSeconds:v.currentTime - at, originalGapMs:summary(originalGaps),
+            sourceFrames:end.totalVideoFrames - start.totalVideoFrames,
+            sourceDrops:end.droppedVideoFrames - start.droppedVideoFrames, observedFps:count / seconds,
+            gapMs:summary(gaps), rafMs:summary(refresh), canvasOptions:display.getContextAttributes(),
+            gapsOver50ms:gaps.filter(x => x > 50.5).length, hiddenTicks,
+            playback:metrics()};
+        };
+      })()`, isolated.id);
+      await delay(1000 * Number(duration));
+      const sample = await run("finishMonitorSample()", isolated.id);
+      const endBounds = await geometry();
+      verifyScreen(endBounds, phase !== "windowed");
+      if ([bounds, endBounds].some(b => b.input[0] !== 1920 || b.input[1] !== 1080) ||
+          sample.interrupted || sample.mediaSeconds < sample.seconds * 0.95 || !sample.sourceFrames) {
+        throw Error(phase + " lost 1080p playback during measurement");
+      }
+      console.log(JSON.stringify({phase, bounds, ...sample}));
+    }
+  } else if (mode === "stream-ui") {
     const output = process.env.DLSS_TEST_OUTPUT ?? "1440p";
     if (!["1440p", "2160p"].includes(output)) throw Error("Use a measured GPU proof output");
     const proof = ".test/stream-" + output + ".h264";
@@ -317,13 +459,20 @@ try {
       const recoveryStart = resumeAfter;
       const earlyRecovery = Array.from({length:6}, (_, i) => readyToPresent(recoveryStart + i * 45));
       const qualifiedAgain = readyToPresent(recoveryStart + 270);
-      reset();
+      slowSource = true;
+      filmDeadline = performance.now();
+      reset({type:"seeking"});
+      const seekKeptQuality = slowSource && filmDeadline === undefined;
+      reset({type:"loadstart"});
+      const newSourceClearedQuality = !slowSource;
       enabled = false;
       return {playing:!video.paused, earlyFrames, qualified, keptAfterLate, fellBack, cooldownHeld,
-        earlyRecovery, qualifiedAgain, clearedOnReset:resumeAfter === 0 && overlay.hidden};
+        earlyRecovery, qualifiedAgain, seekKeptQuality, newSourceClearedQuality,
+        clearedOnReset:resumeAfter === 0 && overlay.hidden};
     })()`, isolated.id);
     if (!result.playing || result.earlyFrames.some(Boolean) || result.earlyRecovery.some(Boolean) ||
-        !["qualified", "keptAfterLate", "fellBack", "cooldownHeld", "qualifiedAgain", "clearedOnReset"]
+        !["qualified", "keptAfterLate", "fellBack", "cooldownHeld", "qualifiedAgain", "seekKeptQuality",
+          "newSourceClearedQuality", "clearedOnReset"]
           .every(key => result[key])) throw Error("Frame timing regression: " + JSON.stringify(result));
     console.log(JSON.stringify({timing:result}, null, 2));
   } else if (mode === "compare" || mode === "compare-ui") {

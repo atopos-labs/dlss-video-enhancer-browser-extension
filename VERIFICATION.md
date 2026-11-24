@@ -1,6 +1,23 @@
 # Verification — DLSS output selection and comparison
 
-Tested November 23, 2026, on Windows with a GeForce RTX 4060 Laptop GPU, NVIDIA driver 621.14 and Chrome 157.0.8103.80. Chrome used a dedicated headless profile.
+Tested on Windows with a GeForce RTX 4060 Laptop GPU. Earlier headless checks used NVIDIA driver 621.14 and Chrome 157.0.8103.80.
+
+## Version 0.12.1 — fullscreen on the external 4K monitor
+
+On November 24, a visible, muted Chrome test profile played the supplied YouTube anime edit around 0:30. Windows reported 3840×2160 at 60 Hz on the external screen and 1920×1080 at 144 Hz on the laptop. Chrome verified the external screen, fullscreen player dimensions, RTX 4060 renderer and 1920×1080 NV12 SDR input. The extension used 3840×2160 hardware-streamed DLSS, Strong detail, QP 16 and temporal processing off. The source measured 23.976 FPS. [Test video](https://www.youtube.com/watch?v=sPyd8I220GI&t=30)
+
+| Mode | Sample | Processed draws | Draws/s | p95 spacing between processed frames | Median picture lag |
+|---|---:|---:|---:|---:|---:|
+| Previous version, fullscreen with divider | 15 s | 355 | 23.66 | 48.6 ms | 70.9 ms |
+| Updated, windowed with divider | 20 s | 479 | 23.95 | 48.7 ms | 85.2 ms |
+| Updated, fullscreen with divider | 20 s | 480 | 23.99 | 41.9 ms | 72.5 ms |
+| Updated, fullscreen without divider | 20 s | 476 | 23.78 | 41.8 ms | 63.2 ms |
+
+Original fullscreen playback presented 479 source frames in 20.0 s, with zero reported source drops and p95 source callback spacing of 41.8 ms. With the divider on, the updated fullscreen run recorded zero stale frames, zero helper drops and a visible processed picture throughout. It still had four presentation gaps over 50.5 ms. With the divider off, the helper dropped two frames, the extension counted two stale drops and briefly showed the original. Stage counts can cross sample boundaries.
+
+DLSS frame spacing is sampled in the browser. Picture lag is measured against YouTube’s media clock at draw time. The external panel’s scanout and physical speaker timing were unmeasured. A 23.976 FPS source frame lasts about 41.7 ms, or 2.5 refreshes on the external screen. Even perfect delivery can therefore show uneven motion at 60 Hz.
+
+The updated scheduler follows source timestamp spacing for slow video and can resume from the first fresh, due streaming frame. Seeking retains the known encoder quality and clears the presentation deadline. The local Chrome regression passed seek, source-change, fallback and recovery checks. The monitor command is in the [README](README.md).
 
 ## Version 0.12.0 — 4K playback and transport fidelity
 

@@ -121,6 +121,7 @@ let session;
 const pending = new Map();
 const presentationQueue = [];
 let presentationTick;
+let filmDeadline;
 let streamDelay = initialStreamDelay;
 const arrivalLags = [];
 let delaySamples = 0;
@@ -206,6 +207,7 @@ function resetWarmup() {
 function restore() {
   overlay.hidden = true;
   lastShown = undefined;
+  filmDeadline = undefined;
   resetWarmup();
   if (status === "DLSS Super Resolution active") status = "Showing the original.";
 }
@@ -278,6 +280,7 @@ function reset(event) {
   lastCaptureTime = -Infinity;
   previousCaptureDropped = false;
   if (["loadstart", "emptied", "resize"].includes(event?.type)) {
+    slowSource = false;
     blocked = false;
     retryAfter = 0;
   }
@@ -433,10 +436,10 @@ function closeFrame(job, result) {
 function clearPresentationQueue() {
   cancelAnimationFrame(presentationTick);
   presentationTick = undefined;
+  filmDeadline = undefined;
   for (const { job, result } of presentationQueue.splice(0)) closeFrame(job, result);
   arrivalLags.length = 0;
   delaySamples = 0;
-  slowSource = false;
   streamDelay = initialStreamDelay;
 }
 
@@ -446,10 +449,13 @@ function updateStreamDelay(lag) {
   if (arrivalLags.length > 32) arrivalLags.shift();
   if (++delaySamples % 8 || arrivalLags.length < 8) return;
   const sorted = [...arrivalLags].sort((a, b) => a - b);
-  slowSource = sourceIntervals.length >= 8 && summary(sourceIntervals).median >= 32;
+  // Keep the known encoder quality across seeks and pause/resume. Switching
+  // quality rebuilds the native encoder, even when the video stays the same.
+  if (sourceIntervals.length >= 8) slowSource = summary(sourceIntervals).median >= 32;
   const limit = slowSource ? slowStreamDelayLimit : initialStreamDelay;
   // The display callback already rounds presentation up to a refresh boundary.
-  const target = Math.max(minStreamDelay, Math.min(limit, sorted[Math.ceil(sorted.length * 0.8) - 1]));
+  const percentile = slowSource ? 0.9 : 0.8;
+  const target = Math.max(minStreamDelay, Math.min(limit, sorted[Math.ceil(sorted.length * percentile) - 1]));
   // Give a slow burst room quickly, then lower the delay gradually to preserve cadence.
   streamDelay += Math.max(-5, Math.min(15, target - streamDelay));
 }
@@ -459,18 +465,34 @@ function schedulePresentation() {
   presentationTick = requestAnimationFrame(now => {
     presentationTick = undefined;
     if (!video || !presentationQueue.length) return;
-    const due = video.currentTime - streamDelay / 1000;
-    if (lastShown || (presentationQueue.length >= 2 && now >= resumeAfter)) {
-      const oldest = video.currentTime - maxPictureGap / 1000;
+    const clock = video.currentTime;
+    const due = clock - streamDelay / 1000;
+    if (now >= resumeAfter) {
+      const oldest = clock - maxPictureGap / 1000;
       // Allow one refresh of jitter before skipping a superseded picture.
       while (presentationQueue[0]?.job.mediaTime < oldest || presentationQueue[1]?.job.mediaTime <= due - 0.017) {
         const expired = presentationQueue.shift();
         closeFrame(expired.job, expired.result);
         stats.staleDrops++;
       }
-      const next = presentationQueue[0]?.job.mediaTime <= due && presentationQueue.shift();
-      if (next) {
-        try { present(next.job, next.result, true); }
+      const next = presentationQueue[0];
+      if (!next) return;
+      const pts = next.job.mediaTime;
+      let deadline = now + (pts - due) * 1000;
+      // Follow the spacing between film frames. Slew gently toward the audio clock
+      // when the measured transport delay changes under load.
+      if (slowSource && filmDeadline !== undefined && lastShown && pts > lastShown.media) {
+        const projected = filmDeadline + (pts - lastShown.media) * 1000;
+        if (Math.abs(deadline - projected) < 20) {
+          deadline = projected + Math.max(-1, Math.min(1, deadline - projected));
+        }
+      }
+      if (now >= deadline) {
+        presentationQueue.shift();
+        try {
+          present(next.job, next.result, true);
+          if (lastShown?.id === next.job.id) filmDeadline = slowSource ? deadline : undefined;
+        }
         finally { closeFrame(next.job, next.result); }
       }
     }
@@ -688,6 +710,7 @@ function attach(next, nextKey) {
   }
   video = next;
   key = nextKey;
+  slowSource = false;
   setZoom(false);
   reset();
   blocked = false;
