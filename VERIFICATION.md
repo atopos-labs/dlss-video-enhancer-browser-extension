@@ -2,6 +2,19 @@
 
 Tested on Windows with a GeForce RTX 4060 Laptop GPU. Earlier headless checks used NVIDIA driver 621.14 and Chrome 157.0.8103.80.
 
+## Version 0.17.0 — DLSS Video Enhancer across websites
+
+Muted Chrome runs verified a plain HTML5 page, the same player in a cross-origin iframe on another loopback port, and the public YouTube anime clip. Each test detected a 1920×1080 SDR source without relying on a YouTube player on the two fixtures. Standalone WebGPU averaged **60.08**, **60.06**, and **59.87 FPS**, respectively, over five seconds with zero helper starts. Each test then activated the registered native 4K DLSS hardware stream and switched back to source-resolution WebGPU by turning DLSS off. The popup reported the embedded player’s status. Container fullscreen, seeking, pause/resume, and passthrough in native video-only fullscreen passed. The local high-FPS fixture bypassed interpolation. [YouTube clip](https://www.youtube.com/watch?v=sPyd8I220GI&t=60)
+
+A separate 1440p reference-stream replay verified the loopback bridge and Chrome decode, presenting 57 packets over two seconds. A longer run through the short fixture’s loop missed its capture-rate threshold.
+
+```powershell
+$env:DLSS_TEST_GENERATION_UI = '1'
+node tools/chrome-test.mjs 'http://127.0.0.1:18765/tools/local.html?site' generation-source
+node tools/chrome-test.mjs 'http://127.0.0.1:18765/tools/local.html?site-embed' generation-source
+node tools/chrome-test.mjs 'https://www.youtube.com/watch?v=sPyd8I220GI&t=60' generation-source
+```
+
 ## Version 0.16.0 — Standalone frame generation
 
 With DLSS off, WebGPU presented **60.11 FPS** on the 1080p23.976 YouTube anime edit and **59.99 FPS** on a local 1080p23.976 clip. Both five-second samples kept 1920×1080 output and measured **58.4 ms** median picture lag against the original media clock. The muted Chrome tests recorded zero helper starts and zero frame submissions. Seeking in fullscreen, the comparison divider, pause and resume, and switching off frame generation passed. The local test also passed through a 60 FPS source without generating frames. [YouTube test clip](https://www.youtube.com/watch?v=sPyd8I220GI&t=60)

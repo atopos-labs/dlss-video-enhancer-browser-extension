@@ -36,6 +36,10 @@
   transform: scale(2);
 }
 
+/* Leave native controls and captions visible in the original video. */
+.dlss-overlay.dlss-generic[data-native-controls] { clip-path: inset(0 0 min(64px, 25%)); }
+.dlss-overlay.dlss-generic[data-native-cues] { clip-path: inset(0 0 min(120px, 28%)); }
+
 .dlss-compare::after {
   content: "";
   position: absolute;
@@ -68,6 +72,7 @@
 }
 
 .dlss-debug-hud > [hidden] { display: none !important; }
+.dlss-debug-hud.dlss-generic-hud { inset: auto; }
 
 /* Leave room for YouTube's fullscreen title and player actions. */
 #movie_player:fullscreen:not(.ytp-autohide) .dlss-debug-hud {

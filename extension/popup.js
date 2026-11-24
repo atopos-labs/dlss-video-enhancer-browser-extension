@@ -36,11 +36,22 @@ detail.addEventListener("change", () => chrome.storage.local.set({ detailBoost: 
 toggle.addEventListener("change", () => chrome.storage.local.set({ enabled: toggle.checked }));
 outputSelect.addEventListener("change", () => chrome.storage.local.set({ output: outputSelect.value }));
 
-const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+async function activeReport(type) {
+  const [tab] = await chrome.tabs.query({active:true, currentWindow:true});
+  const frames = await chrome.runtime.sendMessage({type:"active-video-frames", tabId:tab.id}).catch(() => []) ?? [];
+  const results = await Promise.allSettled([...new Set([0, ...frames])].map(frameId =>
+    chrome.tabs.sendMessage(tab.id, {type}, {frameId})));
+  const reports = results.filter(result => result.status === "fulfilled" && result.value).map(result => result.value);
+  const report = reports.find(value => value.processedVisible && value.playing) ?? reports.find(value => value.playing) ??
+    reports.find(value => value.processedVisible) ?? reports.find(value => value.hasVideo) ?? reports[0];
+  if (!report) throw Error("No video player is accessible in this tab");
+  return report;
+}
+
 async function refresh() {
   try {
     const detailed = debug.open;
-    const report = await chrome.tabs.sendMessage(tab.id, { type: detailed ? "dlss-debug" : "dlss-status" });
+    const report = await activeReport(detailed ? "dlss-debug" : "dlss-status");
     if (detailed && debug.open) {
       latestSnapshot = report;
       copyDebug.disabled = false;
@@ -75,13 +86,13 @@ async function refresh() {
           report.shownHistory === "reset" ? "This still used a single frame." : "Frame history builds during playback.";
     }
   } catch {
-    status.textContent = "Open a YouTube watch page to use DLSS.";
+    status.textContent = "Open or refresh a page with a video.";
     timing.hidden = true;
     generationStatus.hidden = true;
     history.hidden = true;
     latestSnapshot = undefined;
     copyDebug.disabled = true;
-    debugReport.textContent = "No report available. Open or refresh a YouTube watch page.";
+    debugReport.textContent = "No report available for this tab.";
   }
 }
 debug.addEventListener("toggle", () => {

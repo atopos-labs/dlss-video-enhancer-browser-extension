@@ -8,11 +8,13 @@ import { attachInterpolationBench, installInterpolationBenchTransport, startInte
 import { inspectMatchedInterpolation } from "./interpolation-inspect.mjs";
 
 const [url = "http://127.0.0.1:18765/tools/local.html", mode = "probe", duration = "12"] = process.argv.slice(2);
+const extensionName = JSON.parse(await readFile("extension/manifest.json", "utf8")).name;
 const chrome = process.env.DLSS_CHROME ?? "C:/Program Files/Google/Chrome/Application/chrome.exe";
 const monitorTest = mode === "monitor";
 const position = process.env.DLSS_TEST_POSITION;
 if (monitorTest && !/^-?\d+,-?\d+$/.test(position ?? "")) throw Error("Set DLSS_TEST_POSITION to x,y on the 4K display");
-const profile = resolve(".test", ["generation-proof", "generation-source"].includes(mode) ? "chrome-" + mode : "chrome-pipe");
+const profile = resolve(".test", mode === "generation-source" ? "chrome-generation-sites" :
+  ["generation-proof", "stream-ui"].includes(mode) ? "chrome-" + mode : "chrome-pipe");
 const browser = spawn(chrome, [
   ...(monitorTest ? ["--window-position=" + position, "--window-size=1200,800"] : ["--headless=new"]),
   "--mute-audio", "--remote-debugging-pipe", "--enable-unsafe-extension-debugging",
@@ -20,6 +22,7 @@ const browser = spawn(chrome, [
   "--user-data-dir=" + profile, "about:blank"
 ], { stdio: ["ignore", "ignore", "inherit", "pipe", "pipe"], windowsHide: true });
 const local = url.startsWith("http://127.0.0.1:18765/");
+const embeddedFixture = local && url.endsWith("?site-embed");
 const fixtures = [];
 const requestedDetail = Number(process.env.DLSS_TEST_DETAIL ?? 0);
 
@@ -79,7 +82,7 @@ const run = async (expression, contextId, userGesture = false) => {
   return result.value;
 };
 
-async function setPopup(extensionId, checked, output, compare, temporal, detail, frameGeneration) {
+async function setPopup(extensionId, checked, output, compare, temporal, detail, frameGeneration, expectedStatus) {
   const watchTab = tab;
   const {targetId} = await call("Target.createTarget", {
     url:"chrome-extension://" + extensionId + "/popup.html", background:true
@@ -89,6 +92,23 @@ async function setPopup(extensionId, checked, output, compare, temporal, detail,
     for (let attempt = 0; attempt < 30; attempt++) {
       if (await run("Boolean(document.querySelector('#enable:enabled'))")) break;
       await delay(100);
+    }
+    if (expectedStatus) {
+      let status;
+      for (let attempt = 0; attempt < 24; attempt++) {
+        status = await run("document.querySelector('#status').textContent");
+        if (status === expectedStatus) break;
+        await delay(150);
+      }
+      if (status !== expectedStatus) {
+        const diagnosis = await run(`(async () => {
+          const [tab] = await chrome.tabs.query({active:true,currentWindow:true});
+          const frames = tab && await chrome.runtime.sendMessage({type:"active-video-frames",tabId:tab.id}).catch(error => error.message);
+          const report = tab && await chrome.tabs.sendMessage(tab.id,{type:"dlss-status"},{frameId:0}).catch(error => error.message);
+          return {tab,frames,report};
+        })()`);
+        throw Error("Wrong video status in popup: " + status + " " + JSON.stringify(diagnosis));
+      }
     }
     if (mode === "debug-ui") {
       await run("document.querySelector('#debug summary').click()");
@@ -151,12 +171,13 @@ try {
   ({sessionId:tab} = await call("Target.attachToTarget", {targetId, flatten:true}));
   await call("Runtime.enable", {}, tab);
   await call("Network.enable", {}, tab);
+  if (mode === "generation-source") await setPopup(id, false, undefined, false, false, 0, false);
   if (monitorTest) await call("Page.bringToFront", {}, tab);
   await call("Page.navigate", {url}, tab);
   let isolated;
   for (let i = 0; i < 50; i++) {
-    isolated = [...(realms.get(tab)?.values() ?? [])].find(context => context.name === "DLSS for YouTube");
-    if (isolated && await run("Boolean(document.querySelector('video'))").catch(() => false)) break;
+    isolated = [...(realms.get(tab)?.values() ?? [])].find(context => context.name === extensionName);
+    if (isolated && (embeddedFixture || await run("Boolean(document.querySelector('video'))").catch(() => false))) break;
     await delay(200);
   }
   if (!isolated) throw Error("Extension context missing: " + JSON.stringify(await run("({url:location.href,title:document.title,text:document.body?.innerText.slice(0,200)})")));
@@ -217,8 +238,13 @@ try {
   }
   let frame;
   const {frameTree} = await call("Page.getFrameTree", {}, tab);
-  isolated = [...(realms.get(tab)?.values() ?? [])].find(context =>
-    context.name === "DLSS for YouTube" && context.auxData?.frameId === frameTree.frame.id);
+  const videoFrameId = embeddedFixture ? frameTree.childFrames?.[0]?.frame.id : frameTree.frame.id;
+  for (let attempt = 0; attempt < 30; attempt++) {
+    isolated = [...(realms.get(tab)?.values() ?? [])].find(context =>
+      context.name === extensionName && context.auxData?.frameId === videoFrameId);
+    if (isolated && (!embeddedFixture || await run("Boolean(document.querySelector('video'))", isolated.id))) break;
+    await delay(150);
+  }
   if (!isolated) throw Error("Main-frame extension context unavailable after navigation");
   if (mode === "cadence") {
     const cadence = await run(`new Promise(resolve => {
@@ -331,8 +357,8 @@ try {
       throw Error("Motion interpolation, cut handling, or overlay protection failed");
     }
   } else if (mode === "generation-source") {
-    async function waitForState(description, expression) {
-      for (let attempt = 0; attempt < 60; attempt++) {
+    async function waitForState(description, expression, attempts = 60) {
+      for (let attempt = 0; attempt < attempts; attempt++) {
         if (await run(expression, isolated.id)) return;
         await delay(150);
       }
@@ -355,20 +381,29 @@ try {
     console.log(JSON.stringify({standalone:playback}));
     if (playback.outputFps < 50 || !playback.generatedFrames || playback.helperStarts || playback.helperReady ||
         playback.submitted || playback.presentationOrderDrops) throw Error("Standalone frame generation missed its playback checks");
-    await run("document.querySelector('#movie_player').requestFullscreen()", undefined, true);
+    await setPopup(id, false, undefined, true, false, 0, true, "WebGPU frame generation active");
+    await run("(video.closest('#movie_player') ?? video.parentElement).requestFullscreen()", isolated.id, true);
     const target = await run("video.currentTime = Math.min(video.currentTime + 2, video.duration - 3)", isolated.id);
-    await waitForState("Generation did not resume in fullscreen after seek", `!video.seeking && !overlay.hidden &&
+    await waitForState("Generation did not resume in fullscreen after seek", `video && !video.seeking && !overlay.hidden &&
       !generatedCanvas.hidden && document.fullscreenElement?.contains(overlay) &&
       lastShown?.media >= ${target - 0.1} && lastShown.media < ${target + 3}`);
     await run("video.pause()", isolated.id);
     await waitForState("Paused source was obscured", "video.paused && overlay.hidden && !presentationQueue.length");
     await run("video.play()", isolated.id);
     await waitForState("Generation did not resume after pause", "!overlay.hidden && !generatedCanvas.hidden");
+    if (local && url.endsWith("?site")) {
+      await run("document.exitFullscreen()", isolated.id);
+      await run("video.requestFullscreen()", isolated.id, true);
+      await waitForState("Native video fullscreen did not preserve the original", `document.fullscreenElement === video &&
+        !video.paused && overlay.hidden && !session`);
+      await run("document.exitFullscreen()", isolated.id);
+      await waitForState("Generation did not resume after native fullscreen", "!overlay.hidden && !generatedCanvas.hidden");
+    }
     let expectedHelperStarts = 0;
     if (process.env.DLSS_TEST_GENERATION_UI === "1") {
       await setPopup(id, true, "2160p", true, false, 0, true);
       await waitForState("Combined DLSS and frame generation did not activate", `enabled && session?.ready &&
-        lastShown?.interframe && stats.generated >= 10 && canvas.height === 2160`);
+        lastShown?.interframe && stats.generated >= 10 && canvas.height === 2160`, 190);
       expectedHelperStarts = await run("testHelperStarts", isolated.id);
       await setPopup(id, false, undefined, true, false, 0, true);
       await waitForState("Turning off DLSS did not switch to source frames", `!enabled && !session &&
@@ -769,12 +804,17 @@ try {
     });
     await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
     fixtures.push(server);
-    await run(`chrome.runtime.connect = () => ({
+    const {targetInfos} = await call("Target.getTargets");
+    const worker = targetInfos.find(target => target.url === "chrome-extension://" + id + "/background.js");
+    if (!worker) throw Error("Extension worker unavailable for streaming fixture");
+    const {sessionId} = await call("Target.attachToTarget", {targetId:worker.targetId, flatten:true});
+    const {exceptionDetails} = await call("Runtime.evaluate", {expression:`chrome.runtime.connectNative = () => ({
       onDisconnect:{addListener(){}}, disconnect(){},
       onMessage:{addListener(listener){ queueMicrotask(() => listener({
         port:${server.address().port}, token:"a".repeat(64), inFlightLimit:6, avc:true
       })); }}
-    })`, isolated.id);
+    })`}, sessionId);
+    if (exceptionDetails) throw Error(exceptionDetails.text);
     await setPopup(id, true, output, false);
     await delay(2500);
     await run("clearStats()", isolated.id);
@@ -1172,7 +1212,7 @@ try {
           return result;
         })()`, undefined, true);
         await delay(5000);
-        isolated = [...(realms.get(tab)?.values() ?? [])].find(context => context.name === "DLSS for YouTube");
+        isolated = [...(realms.get(tab)?.values() ?? [])].find(context => context.name === extensionName);
         console.log(JSON.stringify({navigation:{linked, actual:await run("location.href"),
           player:await run("({source:key,enabled,status,shown:!overlay.hidden})", isolated.id)}}, null, 2));
       }

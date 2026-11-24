@@ -8,5 +8,18 @@ const sources = new Map([
   ["?24bench", "/fg-bench.mp4"],
   ["?60", "/local-60fps.mp4"]
 ]);
-document.querySelector("video").src = sources.get(location.search) ?? "/local-test.mp4";
+const video = document.querySelector("video");
+if (location.search === "?site-embed") {
+  const embed = document.createElement("iframe");
+  embed.src = "http://127.0.0.1:18766/tools/local.html?site";
+  embed.allowFullscreen = true;
+  embed.style.cssText = "width:min(960px,100%);height:500px;border:0";
+  document.querySelector("#movie_player").replaceWith(embed);
+} else {
+  if (location.search === "?site") {
+    document.querySelector("#movie_player").id = "player";
+    video.className = "";
+  }
+  video.src = location.search === "?site" ? "/local-24fps.mp4" : sources.get(location.search) ?? "/local-test.mp4";
+}
 </script>

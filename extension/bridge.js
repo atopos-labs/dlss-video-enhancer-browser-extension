@@ -1,17 +1,20 @@
 let connected = false;
 
-window.addEventListener("message", event => {
+window.addEventListener("message", async event => {
   if (connected || event.source !== parent || event.data?.type !== "dlss-connect" ||
-      !["https://www.youtube.com", "http://127.0.0.1:18765"].includes(event.origin) ||
+      typeof event.data.ticket !== "string" ||
       event.ports.length !== 1) return;
-  const { token, port, avc, inFlightLimit } = event.data;
-  if (!/^[a-f0-9]{64}$/.test(token) || !Number.isInteger(port) || port < 1 || port > 65535) return;
+  // Only the extension worker can authorize a loopback endpoint. A website
+  // embedding this public resource cannot provide a port or bearer token.
+  const transport = await chrome.runtime.sendMessage({type:"claim-frame-bridge", ticket:event.data.ticket}).catch(() => null);
+  if (!transport || connected || event.origin !== transport.parentOrigin) return;
+  const {token, port, avc, inFlightLimit} = transport;
   connected = true;
   const channel = event.ports[0];
   const url = "http://127.0.0.1:" + port + "/frame";
   let inFlight = 0;
   let initializedConfiguration;
-  let streaming = avc === true;
+  let streaming = avc && event.data.avc === true;
   channel.onmessage = async ({ data: { id, pixels, width = 1920, height = 1080, still, layout, matrix, range, output, disableAvc, history, stream, detail } }) => {
     if (disableAvc) { streaming = false; return; }
     if (!Number.isSafeInteger(id)) return;

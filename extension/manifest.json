@@ -1,7 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "DLSS for YouTube",
-  "version": "0.16.1",
+  "name": "DLSS Video Enhancer",
+  "version": "0.17.0",
+  "description": "Upscale browser video with NVIDIA DLSS and add frames with WebGPU.",
   "permissions": [
     "storage",
     "nativeMessaging"
@@ -11,10 +12,9 @@
   ],
   "content_scripts": [
     {
-      "matches": [
-        "https://www.youtube.com/*",
-        "http://127.0.0.1/tools/local.html*"
-      ],
+      "matches": ["http://*/*", "https://*/*", "file:///*"],
+      "all_frames": true,
+      "match_origin_as_fallback": true,
       "js": [
         "format.js",
         "lz4.js",
@@ -33,6 +33,7 @@
     "service_worker": "background.js"
   },
   "action": {
+    "default_title": "DLSS Video Enhancer",
     "default_popup": "popup.html"
   },
   "web_accessible_resources": [
@@ -40,10 +41,7 @@
       "resources": [
         "bridge.html"
       ],
-      "matches": [
-        "https://www.youtube.com/*",
-        "http://127.0.0.1/*"
-      ]
+      "matches": ["http://*/*", "https://*/*", "file:///*"]
     }
   ],
   "content_security_policy": {

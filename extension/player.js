@@ -29,7 +29,7 @@ const timingFallbackStatus = "Showing the original while DLSS catches up.";
 const originalPlaybackStatus = "Showing the original while DLSS recovers.";
 const initialRecoveryDelay = 650;
 const maxRecoveryDelay = 10000;
-const localFixture = location.origin === "http://127.0.0.1:18765" && location.pathname === "/tools/local.html";
+const youtubeSite = ["www.youtube.com", "m.youtube.com", "www.youtube-nocookie.com"].includes(location.hostname);
 let inputWidth = 0, inputHeight = 0;
 let planeLayouts;
 const waitingForSource = "Waiting for 144p–1440p widescreen SDR at normal speed.";
@@ -202,6 +202,9 @@ let video;
 let key;
 let callback;
 let watcher;
+let playerPort;
+let playerPortRetryAt = 0;
+let nextVideoScan = 0;
 let session;
 const pending = new Map();
 const presentationQueue = [];
@@ -276,7 +279,8 @@ function metrics() {
   const recentWindow = Math.min(rateWindow / 1000, Math.max(seconds, 1));
   const sourceFps = sourceIntervals.length >= 6 ? 1000 / summary(sourceIntervals).median : null;
   return {
-    status, dlssEnabled: enabled, output, outputChoice, autoDownshifts, inputWidth, inputHeight, compare, seconds, eligible: stats.eligible,
+    status, hasVideo:!!video, processedVisible:!!lastShown && overlay.isConnected && !overlay.hidden,
+    dlssEnabled: enabled, output, outputChoice, autoDownshifts, inputWidth, inputHeight, compare, seconds, eligible: stats.eligible,
     submitted: stats.submitted, busyDrops: stats.busyDrops,
     staleDrops: stats.staleDrops, dependencyDrops: stats.dependencyDrops, displayDeadlineDrops: stats.displayDeadlineDrops,
     presentationOrderDrops: stats.presentationOrderDrops, timely: stats.timely, delivered: stats.delivered,
@@ -313,11 +317,11 @@ function resetWarmup() {
 }
 
 function debugSnapshot() {
-  const source = video ?? document.querySelector("#movie_player video.html5-main-video");
+  const source = video ?? document.querySelector("video");
   const quality = source?.getVideoPlaybackQuality();
   let waitingForDecode = 0;
   for (const job of pending.values()) if (job.packetReceived !== undefined) waitingForDecode++;
-  return { ...metrics(), processedVisible:!!lastShown && overlay.isConnected && !overlay.hidden,
+  return { ...metrics(),
     extensionVersion:chrome.runtime.getManifest().version, lastFrameId:lastShown?.id, lastFrameTime:lastShown?.media,
     playing:!!source && !source.paused && !source.seeking && !document.hidden,
     videoWidth:source?.videoWidth, videoHeight:source?.videoHeight,
@@ -502,10 +506,10 @@ function startSession() {
   control.onDisconnect.addListener(() => {
     if (session === current) fail("Helper connection closed. Showing the original.");
   });
-  control.onMessage.addListener(({ port, token, error, inFlightLimit, streamingInFlightLimit, avc, avcInter, temporal, detail, strongDetail, variableInput }) => {
+  control.onMessage.addListener(({ ticket, error, inFlightLimit, streamingInFlightLimit, avc, avcInter, temporal, detail, strongDetail, variableInput }) => {
     if (session !== current) return;
     if (error) { fail(error); return; }
-    if (current.frame || !Number.isInteger(port) || !/^[a-f0-9]{64}$/.test(token)) return;
+    if (current.frame || typeof ticket !== "string") return;
     current.streaming = avc === true && typeof VideoDecoder !== "undefined";
     current.variableInput = variableInput === true;
     current.interframe = avcInter === true;
@@ -534,15 +538,14 @@ function startSession() {
           receive(data);
         }
       };
-      frame.contentWindow.postMessage({ type: "dlss-connect", port, token, avc: current.streaming,
-        inFlightLimit: current.inFlightLimit }, origin, [channel.port2]);
+      frame.contentWindow.postMessage({type:"dlss-connect", ticket, avc:current.streaming}, origin, [channel.port2]);
     }, { once: true });
     document.documentElement.append(frame);
   });
 }
 
 function place() {
-  if (!video?.parentElement || !video.isConnected) return false;
+  if (!video?.isConnected) return false;
   if (document.fullscreenElement && !document.fullscreenElement.contains(overlay)) return false;
   const rect = video.getBoundingClientRect();
   const style = getComputedStyle(video);
@@ -554,6 +557,14 @@ function place() {
   overlay.style.top = (rect.top - parent.top - offset.clientTop + offset.scrollTop) + "px";
   overlay.style.width = rect.width + "px";
   overlay.style.height = rect.height + "px";
+  if (debugHud.classList.contains("dlss-generic-hud")) {
+    for (const prop of ["left", "top", "width", "height"]) debugHud.style[prop] = overlay.style[prop];
+  }
+  if (overlay.classList.contains("dlss-generic")) {
+    overlay.toggleAttribute("data-native-cues", [...video.textTracks].some(track =>
+      track.mode === "showing" && track.activeCues?.length));
+    overlay.toggleAttribute("data-native-controls", video.controls && video.matches(":hover, :focus-within"));
+  }
   canvas.style.objectFit = original.style.objectFit = style.objectFit;
   canvas.style.objectPosition = original.style.objectPosition = style.objectPosition;
   generatedCanvas.style.objectFit = style.objectFit;
@@ -851,7 +862,7 @@ function present(job, { pixels, compressed = false, decodedFrame, nativeMs, queu
   }
   if (error) { fail(error); return; }
   if ((!enabled && !generationLookahead()) || video.seeking || video.paused !== job.still || document.hidden ||
-      video.closest("#movie_player")?.matches(".ad-showing, .ad-interrupting") ||
+      youtubeAd() ||
       video.videoWidth !== inputWidth || video.videoHeight !== inputHeight || video.mediaKeys) {
     stats.staleDrops++;
     return;
@@ -961,7 +972,7 @@ function present(job, { pixels, compressed = false, decodedFrame, nativeMs, queu
 
 function frame(now, meta) {
   callback = video.requestVideoFrameCallback(frame);
-  if (video.paused || video.seeking) return;
+  if (video.paused || video.seeking || document.fullscreenElement === video) return;
   if (!enabled && (video.videoWidth !== inputWidth || video.videoHeight !== inputHeight)) {
     reset();
     inputWidth = original.width = video.videoWidth;
@@ -1001,8 +1012,7 @@ function frame(now, meta) {
 
 function captureGenerationFrame(meta) {
   if (!generationEnabled || blocked || document.hidden) return;
-  const player = video.closest("#movie_player");
-  if (!player || player.matches(".ad-showing, .ad-interrupting") || video.mediaKeys || video.playbackRate !== 1) {
+  if (youtubeAd() || video.mediaKeys || video.playbackRate !== 1) {
     restore();
     clearPresentationQueue();
     status = video.mediaKeys ? "Protected video. Showing the original." : "Showing the original.";
@@ -1078,8 +1088,7 @@ function flushFilmUploads(current) {
 
 async function capture(meta, still) {
   if (!enabled || blocked || video.seeking || document.hidden) return;
-  const player = video.closest("#movie_player");
-  if (!player || player.matches(".ad-showing, .ad-interrupting") || video.mediaKeys ||
+  if (youtubeAd() || video.mediaKeys ||
       !supportedInput(meta.width, meta.height) || video.playbackRate !== 1) {
     status = video.mediaKeys ? "Protected video. Showing the original." : waitingForSource;
     restore();
@@ -1240,6 +1249,49 @@ async function capture(meta, still) {
   }
 }
 
+function youtubeAd() {
+  return youtubeSite && video.closest("#movie_player.ad-showing, #movie_player.ad-interrupting");
+}
+
+function selectVideo() {
+  const fullscreen = document.fullscreenElement;
+  const primary = youtubeSite && document.querySelector("#movie_player video.html5-main-video");
+  const candidates = primary && (!fullscreen || fullscreen.contains(primary)) ? [primary] : document.querySelectorAll("video");
+  let selected = null, selectedArea = 0, selectedPlaying = false;
+  for (const candidate of candidates) {
+    if (fullscreen && !fullscreen.contains(candidate)) continue;
+    if ((!candidate.videoWidth && candidate !== video) || getComputedStyle(candidate).visibility !== "visible") continue;
+    const {left, top, right, bottom} = candidate.getBoundingClientRect();
+    const area = Math.max(0, Math.min(innerWidth, right) - Math.max(left, 0)) *
+      Math.max(0, Math.min(innerHeight, bottom) - Math.max(top, 0));
+    if (!area) continue;
+    const playing = !candidate.paused && !candidate.ended;
+    if ((playing && !selectedPlaying) || (playing === selectedPlaying && area > selectedArea)) {
+      selected = candidate;
+      selectedArea = area;
+      selectedPlaying = playing;
+    }
+  }
+  return selected;
+}
+
+function registerVideoFrame() {
+  if (playerPort || performance.now() < playerPortRetryAt) return;
+  const port = chrome.runtime.connect({name:"video-player"});
+  playerPort = port;
+  port.onDisconnect.addListener(() => {
+    void chrome.runtime.lastError;
+    if (playerPort !== port) return;
+    playerPort = undefined;
+    playerPortRetryAt = performance.now() + 500;
+  });
+}
+
+function unregisterVideoFrame() {
+  playerPort?.disconnect();
+  playerPort = undefined;
+}
+
 function attach(next, nextKey) {
   if (!debugPanel.hidden) setDebugOpen(false);
   debugHud.remove();
@@ -1258,21 +1310,35 @@ function attach(next, nextKey) {
   clearStats();
   autoDownshifts = 0;
   if (outputChoice === autoOutput && output !== defaultOutput) applyOutput(defaultOutput);
-  if (!video) { stopSession(); return; }
+  if (!video) {
+    unregisterVideoFrame();
+    stopSession();
+    status = "Waiting for a visible video.";
+    return;
+  }
+  const player = video.closest("#movie_player");
+  overlay.classList.toggle("dlss-generic", !player);
+  debugHud.classList.toggle("dlss-generic-hud", !player);
+  if (player) debugHud.removeAttribute("style");
   video.parentElement.append(overlay);
-  video.closest("#movie_player").append(debugHud);
+  (player ?? video.parentElement).append(debugHud);
   for (const event of mediaEvents) video.addEventListener(event, reset);
   callback = video.requestVideoFrameCallback(frame);
 }
 
 function syncPlayer() {
   if ((!enabled && !generationEnabled) || document.hidden) return;
-  const visiblePlayer = localFixture || location.pathname === "/watch";
-  const next = visiblePlayer ? document.querySelector("#movie_player video.html5-main-video") : null;
-  const nextKey = location.pathname + "?" + (new URLSearchParams(location.search).get("v") || "") +
-    "|" + (next?.currentSrc || "");
-  if (video !== next || key !== nextKey) attach(next, nextKey);
   const now = performance.now();
+  if (now >= nextVideoScan) {
+    nextVideoScan = now + 250;
+    const next = selectVideo();
+    const nextKey = next ? location.pathname + "?" + (youtubeSite ? new URLSearchParams(location.search).get("v") || "" : "") +
+      "|" + next.currentSrc : "";
+    if (video !== next || key !== nextKey) attach(next, nextKey);
+  }
+  if (video) registerVideoFrame();
+  else { status = "Waiting for a visible video."; return; }
+  if (document.fullscreenElement === video) return;
   if (!enabled) {
     if (lastShown && (now - lastShown.wall > Math.max(maxPictureGap, generationInterval * 2) ||
         displayedFrameExpired(now) || !place())) {
@@ -1321,6 +1387,7 @@ function setEnabled(value) {
 function syncPlaybackWatcher() {
   if (enabled || generationEnabled) {
     status = enabled ? waitingForSource : "Showing the original.";
+    nextVideoScan = 0;
     syncPlayer();
     watcher ??= setInterval(syncPlayer, 40);
   } else {
@@ -1433,9 +1500,17 @@ document.addEventListener("visibilitychange", event => {
     reset(event);
     stopSession();
     releaseInterpolation();
-  } else syncPlayer();
+    unregisterVideoFrame();
+  } else { nextVideoScan = 0; syncPlayer(); }
 });
 document.addEventListener("fullscreenchange", () => {
+  nextVideoScan = 0;
+  if (video && document.fullscreenElement === video) {
+    reset();
+    stopSession();
+    status = "Native video fullscreen. Showing the original.";
+    return;
+  }
   if (overlay.hidden || place()) return;
   if (!enabled) {
     restore();
@@ -1443,9 +1518,11 @@ document.addEventListener("fullscreenchange", () => {
   } else if (lastShown?.still) restore();
   else fallBackForPlayback(undefined, "Fullscreen layout");
 });
-window.addEventListener("yt-navigate-start", () => { reset(); stopSession(); attach(null, ""); });
-window.addEventListener("yt-navigate-finish", syncPlayer);
-window.addEventListener("pagehide", () => { reset(); stopSession(); releaseInterpolation(); });
+if (youtubeSite) {
+  window.addEventListener("yt-navigate-start", () => { reset(); stopSession(); attach(null, ""); });
+  window.addEventListener("yt-navigate-finish", () => { nextVideoScan = 0; syncPlayer(); });
+}
+window.addEventListener("pagehide", () => { reset(); stopSession(); releaseInterpolation(); unregisterVideoFrame(); });
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== "local") return;
   if (changes.output) setOutput(changes.output.newValue);
