@@ -2,6 +2,18 @@
 
 Tested on Windows with a GeForce RTX 4060 Laptop GPU. Earlier headless checks used NVIDIA driver 621.14 and Chrome 157.0.8103.80.
 
+## Version 0.13.0 — variable source resolution
+
+On November 24, a muted Chrome profile on the RTX 4060 Laptop GPU switched quality tiers within the same public YouTube watch page. Chrome confirmed the decoded source dimensions, a source-sized comparison canvas and advancing hardware-streamed DLSS frames at each upscale target. A local HTML5 test repeated the sequence with moving FFmpeg patterns. [Public test video](https://www.youtube.com/watch?v=sPyd8I220GI)
+
+| Decoded source | Verified upscale targets on YouTube and local video | Verified original playback |
+|---|---|---|
+| 256×144, 426×240, 640×360, 854×480, 1280×720 | 1920×1080 and 2560×1440 | |
+| 1920×1080 | 2560×1440 | 1920×1080 |
+| 2560×1440 | 3840×2160, Quality mode | 2560×1440 |
+
+All 12 upscale cases passed on both sources. On the local patterns, corresponding source and processed pictures were sampled at 64×36 to check for blank output, gross color errors and layout corruption. Mean absolute RGB differences ranged from 0.43 to 3.41 on a 0–255 scale. These checks establish end-to-end operation. Sustained FPS and perceptual quality across this resolution matrix were outside this test. The muted local timing regression also passed.
+
 ## Version 0.12.1 — fullscreen on the external 4K monitor
 
 On November 24, a visible, muted Chrome test profile played the supplied YouTube anime edit around 0:30. Windows reported 3840×2160 at 60 Hz on the external screen and 1920×1080 at 144 Hz on the laptop. Chrome verified the external screen, fullscreen player dimensions, RTX 4060 renderer and 1920×1080 NV12 SDR input. The extension used 3840×2160 hardware-streamed DLSS, Strong detail, QP 16 and temporal processing off. The source measured 23.976 FPS. [Test video](https://www.youtube.com/watch?v=sPyd8I220GI&t=30)

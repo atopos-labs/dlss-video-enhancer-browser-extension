@@ -1,14 +1,17 @@
 # DLSS for YouTube
 
-A Chrome Manifest V3 extension and Windows x64 Native Messaging host. The host evaluates NVIDIA NGX DLSS Super Resolution on 1920×1080 SDR video and returns frames at the selected output resolution. The extension draws the canvas at the existing player’s size. The original video element continues to own playback and audio.
+A Chrome Manifest V3 extension and Windows x64 Native Messaging host. The host evaluates NVIDIA NGX DLSS Super Resolution on decoded SDR video at its source resolution and returns frames at the selected output resolution. The original YouTube player controls playback, audio and captions.
 
-This is a one-tab, one-GPU prototype. Input is 1080p NV12 or I420 at normal playback speed. Hardware streaming follows the decoded source rate up to 60 fps. The lossless transport samples at up to 30 fps. Other resolutions, HDR, ads, protected streams and inaccessible frames use normal playback. Select **1080p** in YouTube’s quality menu and choose a target in the extension popup.
+The helper serves one tab and one RTX GPU. It accepts standard 16:9 streams at 144p, 240p, 360p, 480p, 720p, 1080p and 1440p, in NV12 or I420 at normal playback speed. Select the desired output in the popup. YouTube can change source tiers automatically. The original plays while DLSS starts, when the source meets or exceeds the selected output, or when the stream is ineligible. Hardware streaming follows the source cadence up to 60 FPS. Lossless transport samples at up to 30 FPS.
 
-| Popup option | Output pixels | DLSS mode |
+| Popup option | Output pixels | Eligible source heights |
 |---|---:|---|
-| 2K (1440p) | 2560×1440 | Quality |
-| 1800p | 3200×1800 | Balanced |
-| 4K (2160p) | 3840×2160 | Performance |
+| Full HD (1080p) | 1920×1080 | 144p through 720p |
+| 2K (1440p) | 2560×1440 | 144p through 1080p |
+| 1800p | 3200×1800 | 144p through 1440p |
+| 4K (2160p) | 3840×2160 | 144p through 1440p |
+
+For 4K output, 1080p input requests DLSS Performance mode and 1440p input requests Quality mode. The helper selects the mode from the actual input and target dimensions. A 256×144 source enlarged to 2560×1440 is a 10× enlargement on each axis and retains limited source detail.
 
 The output setting persists and defaults to 4K. During startup and resolution changes the original picture stays visible while one frame initializes the GPU. In muted Chrome on an RTX 4060 Laptop GPU, the 4K comparison displayed 57.2 and 59.2 FPS in two 30-second runs of a 60 FPS YouTube video. See the verification report for startup and picture lag.
 
@@ -42,7 +45,7 @@ cmd.exe /d /c tools\build.cmd
    .\tools\install-native.ps1 -ExtensionId YOUR_EXTENSION_ID
    ```
 
-3. Open or reload a YouTube watch page, choose 1080p for testing, and tick **Enable DLSS Super Resolution** in the toolbar popup. Use **Output resolution** to choose a target. Chrome starts the helper when an eligible video plays.
+3. Open or reload a YouTube watch page and tick **Enable DLSS Super Resolution** in the toolbar popup. Choose **2K (1440p)** to upscale an eligible source up through 1080p. Chrome starts the helper when an eligible video plays.
 
 For an existing installation, turn off the checkbox before rebuilding the helper. Reload the unpacked extension on `chrome://extensions`, refresh the YouTube tab, and turn the checkbox back on. The registration still applies at the same workspace path.
 
@@ -100,6 +103,16 @@ node tools/chrome-test.mjs 'https://www.youtube.com/watch?v=sPyd8I220GI&t=30' li
 $env:DLSS_TEST_POSITION = '-1800,80'
 $env:DLSS_TEST_COMPARE = '1'
 node tools/chrome-test.mjs 'https://www.youtube.com/watch?v=sPyd8I220GI&t=30' monitor 15
+
+# Switch source resolutions in one muted YouTube tab, testing output changes and passthrough.
+node tools/chrome-test.mjs 'https://www.youtube.com/watch?v=sPyd8I220GI&t=15' source-ladder
+
+# Repeat with generated moving patterns and compare source and output pixels.
+foreach ($size in '256x144','426x240','640x360','854x480','1280x720','1920x1080','2560x1440') {
+  $h = $size.Split('x')[1]
+  ffmpeg -loglevel error -y -f lavfi -i "testsrc2=size=${size}:rate=24" -t 9 -c:v libx264 -preset ultrafast -pix_fmt yuv420p -colorspace bt709 -color_primaries bt709 -color_trc bt709 ".test/source-$h.mp4"
+}
+node tools/chrome-test.mjs 'http://127.0.0.1:18765/tools/local.html' source-ladder
 ```
 
 The Chrome harness uses a dedicated profile under `.test` and mutes its browser audio. Set `$env:DLSS_CHROME` to an alternate Chrome executable path when needed. Register the ID printed by the harness if Chrome reports a missing host. In an ordinary YouTube tab, select the extension’s isolated world in DevTools and evaluate `metrics()` for counters and timing percentiles or `clearStats()` to start a new measurement.

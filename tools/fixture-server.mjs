@@ -6,6 +6,10 @@ import { fileURLToPath } from "node:url";
 const html = new URL("./local.html", import.meta.url);
 const clips = new Map(["local-test.mp4", "local-24fps.mp4", "local-60fps.mp4"].map(name =>
   ["/" + name, fileURLToPath(new URL("../.test/" + name, import.meta.url))]));
+for (const height of [144, 240, 360, 480, 720, 1080, 1440]) {
+  const name = "source-" + height + ".mp4";
+  clips.set("/" + name, fileURLToPath(new URL("../.test/" + name, import.meta.url)));
+}
 
 export async function startFixture(port = 18765) {
   const server = createServer(async (request, response) => {

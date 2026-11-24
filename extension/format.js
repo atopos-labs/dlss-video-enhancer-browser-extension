@@ -1,8 +1,11 @@
-const inputWidth = 1920;
-const inputHeight = 1080;
-const inputBytes = inputWidth * inputHeight * 3 / 2;
+const sourceHeights = new Set([144, 240, 360, 480, 720, 1080, 1440]);
+function supportedInput(width, height) {
+  return sourceHeights.has(height) && Number.isInteger(width) && width <= 2560 &&
+    width % 2 === 0 && Math.abs(width * 9 - height * 16) <= 18;
+}
 const defaultOutput = "2160p";
 const outputProfiles = new Map([
+  ["1080p", { width: 1920, height: 1080, label: "Full HD (1080p)" }],
   ["1440p", { width: 2560, height: 1440, label: "2K (1440p)" }],
   ["1800p", { width: 3200, height: 1800, label: "1800p" }],
   ["2160p", { width: 3840, height: 2160, label: "4K (2160p)" }]

@@ -30,9 +30,14 @@
 
 using Microsoft::WRL::ComPtr;
 using Clock = std::chrono::steady_clock;
-constexpr unsigned inputWidth = 1920, inputHeight = 1080;
-constexpr size_t inputBytes = inputWidth * inputHeight * 4;
-constexpr UINT inputYuvBytes = inputWidth * inputHeight * 3 / 2;
+constexpr UINT defaultWidth = 1920, defaultHeight = 1080;
+constexpr UINT defaultYuvBytes = defaultWidth * defaultHeight * 3 / 2;
+constexpr UINT maxInputBytes = 2560 * 1440 * 3 / 2;
+
+static bool supportedInput(uint64_t width, uint64_t height) {
+    if (height != 144 && height != 240 && height != 360 && height != 480 && height != 720 && height != 1080 && height != 1440) return false;
+    return width <= 2560 && width % 2 == 0 && width * 9 + 18 >= height * 16 && width * 9 <= height * 16 + 18;
+}
 constexpr const char* backend = "NGX DLSS Super Resolution (D3D11 SuperSampling)";
 
 struct OutputProfile {
@@ -47,12 +52,14 @@ struct FrameTime {
     uint64_t microseconds;
 };
 
+constexpr OutputProfile fhd{1920, 1080, NVSDK_NGX_PerfQuality_Value_MaxQuality};
 constexpr OutputProfile qhd{2560, 1440, NVSDK_NGX_PerfQuality_Value_MaxQuality};
 constexpr OutputProfile intermediate{3200, 1800, NVSDK_NGX_PerfQuality_Value_Balanced};
 constexpr OutputProfile uhd{3840, 2160, NVSDK_NGX_PerfQuality_Value_MaxPerf};
 constexpr UINT videoKeyInterval = 30;
 
 static const OutputProfile* outputProfile(std::string_view name) {
+    if (name == "1080p") return &fhd;
     if (name == "1440p") return &qhd;
     if (name == "1800p") return &intermediate;
     if (name == "2160p" || name.empty()) return &uhd;
@@ -79,6 +86,9 @@ static void checkNgx(NVSDK_NGX_Result result, const char* action) {
 
 class Dlss {
 public:
+    explicit Dlss(UINT width = defaultWidth, UINT height = defaultHeight)
+        : inputWidth(width), inputHeight(height), inputYuvBytes(width * height * 3 / 2),
+          sceneSamples(((width + 7) / 16) * ((height + 7) / 16)) {}
     ~Dlss() {
         encoder.reset();
         if (feature) NVSDK_NGX_D3D11_ReleaseFeature(feature);
@@ -155,10 +165,18 @@ public:
         create.Feature.InHeight = inputHeight;
         create.Feature.InTargetWidth = outputWidth;
         create.Feature.InTargetHeight = outputHeight;
-        create.Feature.InPerfQualityValue = output.mode;
+        auto mode = output.mode;
+        if (inputHeight != defaultHeight) {
+            const float ratio = static_cast<float>(inputHeight) / outputHeight;
+            mode = ratio <= 0.4f ? NVSDK_NGX_PerfQuality_Value_UltraPerformance :
+                ratio <= 0.54f ? NVSDK_NGX_PerfQuality_Value_MaxPerf :
+                ratio < 0.64f ? NVSDK_NGX_PerfQuality_Value_Balanced : NVSDK_NGX_PerfQuality_Value_MaxQuality;
+        }
+        create.Feature.InPerfQualityValue = mode;
         create.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
-        const auto* presetParameter = output.mode == NVSDK_NGX_PerfQuality_Value_MaxPerf ?
-            NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance : output.mode == NVSDK_NGX_PerfQuality_Value_Balanced ?
+        const auto* presetParameter = mode == NVSDK_NGX_PerfQuality_Value_UltraPerformance ?
+            NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance : mode == NVSDK_NGX_PerfQuality_Value_MaxPerf ?
+            NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance : mode == NVSDK_NGX_PerfQuality_Value_Balanced ?
             NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced : NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality;
         NVSDK_NGX_Parameter_SetUI(params, presetParameter, preset);
         checkNgx(NGX_D3D11_CREATE_DLSS_EXT(context.Get(), &feature, params, &create), "NGX Create SuperSampling");
@@ -334,7 +352,7 @@ private:
     }
 
     bool evaluateTemporal(const char* input, const FrameTime& time, bool fullRange, bool bt601) {
-        constexpr UINT blocksX = (inputWidth + 15) / 16, blocksY = (inputHeight + 15) / 16;
+        const UINT blocksX = (inputWidth + 15) / 16, blocksY = (inputHeight + 15) / 16;
         if (!expandMotion) {
             downsampleLuma = compileShader("DownsampleLuma");
             estimateCameraMotion = compileShader("EstimateCameraMotion");
@@ -447,7 +465,8 @@ private:
     ComPtr<ID3D11ComputeShader> downsampleLuma, estimateCameraMotion, estimateMotion, expandMotion;
     ComPtr<ID3D11SamplerState> lumaSampler;
     TextureViews currentLuma, previousLuma, cameraMotion, blockMotion, pixelMotion;
-    std::array<unsigned char, ((inputWidth + 7) / 16) * ((inputHeight + 7) / 16)> sceneSamples{};
+    const UINT inputWidth, inputHeight, inputYuvBytes;
+    std::vector<unsigned char> sceneSamples;
     FrameTime previousTime{};
     bool historyValid = false, previousFullRange = false, previousBt601 = false;
     std::unique_ptr<Nvenc> encoder;
@@ -470,7 +489,7 @@ static int proof(Dlss& dlss, const OutputProfile& profile, const wchar_t* inputP
     std::ifstream input(inputPath, std::ios::binary);
     std::ofstream output(outputPath, std::ios::binary);
     if (!input || !output) throw std::runtime_error("Cannot open proof input or output");
-    std::vector<char> source(inputBytes), result(profile.width * profile.height * 4);
+    std::vector<char> source(defaultWidth * defaultHeight * 4), result(profile.width * profile.height * 4);
     unsigned frames = 0;
     double total = 0;
     while (input.read(source.data(), source.size())) {
@@ -491,7 +510,7 @@ static int proof(Dlss& dlss, const OutputProfile& profile, const wchar_t* inputP
 static int streamProof(Dlss& dlss, const wchar_t* inputPath, const wchar_t* outputPath, int count) {
     std::ifstream input(inputPath, std::ios::binary);
     std::ofstream output(outputPath, std::ios::binary);
-    std::vector<char> frame(inputYuvBytes);
+    std::vector<char> frame(defaultYuvBytes);
     if (!input.read(frame.data(), frame.size()) || !output || count < 1 || count > 300) {
         throw std::runtime_error("Expected one or more 1080p I420 frames and a test count from 1 to 300");
     }
@@ -516,7 +535,7 @@ static int videoProof(Dlss& dlss, const OutputProfile& profile, const wchar_t* i
     std::ifstream input(inputPath, std::ios::binary);
     std::ofstream output(outputPath, std::ios::binary);
     if (!input || !output) throw std::runtime_error("Cannot open proof input or output");
-    std::vector<char> source(inputYuvBytes);
+    std::vector<char> source(defaultYuvBytes);
     std::string result(keyInterval ? 0 : profile.nv12Bytes(), '\0');
     unsigned frames = 0, reused = 0;
     double total = 0;
@@ -637,6 +656,7 @@ static int serve(std::string origin, const std::filesystem::path& runtime, const
     const std::string authorization = "Bearer " + sessionToken();
     std::unique_ptr<Dlss> dlss;
     const OutputProfile* currentProfile = nullptr;
+    UINT currentWidth = 0, currentHeight = 0;
     bool configured = false;
     std::string backendError;
     FrameQueue evaluation;
@@ -651,7 +671,7 @@ static int serve(std::string origin, const std::filesystem::path& runtime, const
     server.set_keep_alive_timeout(2);
     server.set_read_timeout(2);
     server.set_write_timeout(2);
-    server.set_payload_max_length(inputYuvBytes);
+    server.set_payload_max_length(maxInputBytes);
     const int port = server.bind_to_any_port("127.0.0.1");
     if (port <= 0) throw std::runtime_error("Cannot bind authenticated loopback transport");
 
@@ -679,9 +699,8 @@ static int serve(std::string origin, const std::filesystem::path& runtime, const
         // Each worker reuses its upload allocation across requests.
         thread_local std::string pixels;
         pixels.clear();
-        pixels.reserve(inputYuvBytes);
         if (!readBody([&](const char* chunk, size_t size) {
-            if (size > inputYuvBytes - pixels.size()) return false;
+            if (size > maxInputBytes - pixels.size()) return false;
             pixels.append(chunk, size);
             return true;
         })) return;
@@ -702,7 +721,11 @@ static int serve(std::string origin, const std::filesystem::path& runtime, const
         const unsigned detail = detailParam == "2" ? 2 : detailParam == "1" ? 1 : 0;
         uint64_t frameId = 0, streamEpoch = 0;
         FrameTime time{};
-        if (pixels.size() != inputYuvBytes || request.get_header_value("Content-Type") != "application/octet-stream" ||
+        uint64_t width = defaultWidth, height = defaultHeight;
+        const bool hasSize = request.has_param("width") || request.has_param("height");
+        if ((hasSize && (!unsignedParam(request, "width", width) || !unsignedParam(request, "height", height))) ||
+            !supportedInput(width, height) || pixels.size() != width * height * 3 / 2 ||
+            (profile && height >= profile->height) || request.get_header_value("Content-Type") != "application/octet-stream" ||
             (layout != "i420" && layout != "nv12") || (matrix != "709" && matrix != "601") ||
             (range != "full" && range != "limited") || !profile ||
             (!detailParam.empty() && detail == 0) ||
@@ -722,7 +745,7 @@ static int serve(std::string origin, const std::filesystem::path& runtime, const
         std::unique_lock gate(evaluation, std::adopt_lock);
         // Concurrent HTTP uploads can reach the GPU out of capture order.
         if (frameId && frameId <= lastFrameId && (interframe || temporal || lastUsedTemporal ||
-            detail != lastUsedDetail || profile != currentProfile)) {
+            detail != lastUsedDetail || profile != currentProfile || width != currentWidth || height != currentHeight)) {
             response.set_header("X-DLSS-Drop", "superseded");
             response.status = 429;
             return;
@@ -733,6 +756,12 @@ static int serve(std::string origin, const std::filesystem::path& runtime, const
         const auto start = Clock::now();
         bool encoded = false;
         try {
+            if (width != currentWidth || height != currentHeight) {
+                dlss.reset();
+                currentWidth = static_cast<UINT>(width);
+                currentHeight = static_cast<UINT>(height);
+                currentProfile = nullptr;
+            }
             if (currentProfile != profile) {
                 backendError.clear();
                 currentProfile = profile;
@@ -741,7 +770,7 @@ static int serve(std::string origin, const std::filesystem::path& runtime, const
             }
             if (!backendError.empty()) throw std::runtime_error(backendError);
             if (!dlss) {
-                auto replacement = std::make_unique<Dlss>();
+                auto replacement = std::make_unique<Dlss>(currentWidth, currentHeight);
                 replacement->initialize(runtime, data);
                 dlss = std::move(replacement);
             }
@@ -818,7 +847,7 @@ static int serve(std::string origin, const std::filesystem::path& runtime, const
         server.wait_until_ready();
         nativeMessage("{\"port\":" + std::to_string(port) +
             ",\"token\":\"" + authorization.substr(7) +
-            "\",\"inFlightLimit\":2,\"streamingInFlightLimit\":6,\"avc\":true,\"avcInter\":true,\"temporal\":true,\"detail\":true,\"strongDetail\":true}");
+            "\",\"inFlightLimit\":2,\"streamingInFlightLimit\":6,\"avc\":true,\"avcInter\":true,\"temporal\":true,\"detail\":true,\"strongDetail\":true,\"variableInput\":true}");
         // Chrome owns the control channel. Closing the Native Messaging port ends the session.
         (void)std::getc(stdin);
     } catch (...) {

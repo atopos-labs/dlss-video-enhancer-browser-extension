@@ -184,7 +184,8 @@ try {
         }
         video.play().catch(() => {});
       }
-      player?.setPlaybackQualityRange?.("hd1080", "hd1080");
+      const quality = ${mode === "source-ladder" ? '"tiny"' : '"hd1080"'};
+      player?.setPlaybackQualityRange?.(quality, quality);
       return {title:document.title, state:player?.getPlayerState?.(), text:document.body.innerText.slice(0,180)};
     })()`);
     console.log(state);
@@ -235,7 +236,73 @@ try {
     console.log(JSON.stringify({frame}, null, 2));
   }
 
-  if (monitorTest) {
+  if (mode === "source-ladder") {
+    const qualities = [[144,"tiny"], [240,"small"], [360,"medium"], [480,"large"], [720,"hd720"], [1080,"hd1080"], [1440,"hd1440"]];
+    let failed = false;
+    for (const [height, quality] of qualities) {
+      if (local) {
+        await run(`(() => {
+          const v=document.querySelector("video");
+          v.src="/source-${height}.mp4";
+          v.muted=true; v.play().catch(() => {});
+        })()`);
+      } else {
+        await run(`(() => {
+          const p=document.querySelector("#movie_player"), v=p.querySelector(".html5-main-video");
+          p.setPlaybackQualityRange("${quality}", "${quality}");
+          v.currentTime=15 + ${qualities.findIndex(row => row[0] === height)} * 20;
+          v.play().catch(() => {});
+        })()`);
+      }
+      for (const output of height === 1440 ? ["1440p", "2160p"] : ["1080p", "1440p"]) {
+        await run("chrome.storage.local.set(" + JSON.stringify({enabled:true, output, compare:true, temporal:false, detailBoost:0}) + ")", isolated.id);
+        let sample;
+        let ready = false;
+        let firstFrame;
+        const bypass = height >= parseInt(output);
+        for (let i=0; i<105; i++) {
+          sample = await run(`(() => {
+            const v=document.querySelector("#movie_player video.html5-main-video");
+            return {decoded:[v.videoWidth,v.videoHeight], input:[inputWidth,inputHeight], output,
+              canvas:[canvas.width,canvas.height], original:[original.width,original.height],
+              visible:!overlay.hidden, frame:lastShown?.id, status, streaming:session?.streaming};
+          })()`, isolated.id);
+          if (sample.decoded[1] === height && sample.input[1] === height && sample.output === output &&
+              sample.canvas[1] === parseInt(output) && (bypass ? !sample.visible && sample.status.includes("at or above") :
+              sample.visible && sample.frame && sample.original[1] === height && sample.streaming)) {
+            if (bypass || (firstFrame !== undefined && sample.frame > firstFrame)) {
+              ready = true;
+              break;
+            }
+            firstFrame = sample.frame;
+          }
+          await delay(200);
+        }
+        let pixels;
+        if (local && ready && !bypass) {
+          pixels = await run(`(() => {
+            const ctx = new OffscreenCanvas(64,36).getContext("2d", {willReadFrequently:true});
+            const sampleCanvas = image => {
+              ctx.drawImage(image,0,0,64,36);
+              return ctx.getImageData(0,0,64,36).data;
+            };
+            const reference = sampleCanvas(original), processed = sampleCanvas(canvas);
+            let error = 0, low = 255, high = 0;
+            for (let i=0; i<processed.length; i++) {
+              if (i % 4 === 3) continue;
+              error += Math.abs(processed[i] - reference[i]);
+              low = Math.min(low,processed[i]); high = Math.max(high,processed[i]);
+            }
+            return {meanRgbError:error / (64 * 36 * 3), range:high-low};
+          })()`, isolated.id);
+          if (pixels.range < 100 || pixels.meanRgbError > 35) failed = true;
+        }
+        if (!ready) failed = true;
+        console.log(JSON.stringify({height, target:output, sample, pixels}));
+      }
+    }
+    if (failed) throw Error("Source resolution verification incomplete; inspect the individual measurements");
+  } else if (monitorTest) {
     const compare = process.env.DLSS_TEST_COMPARE === "1";
     const geometry = () => run(`(() => {
       const px = value => Math.round(value * devicePixelRatio);
@@ -438,6 +505,8 @@ try {
     const result = await run(`(() => {
       // Drive the production timing decisions at deterministic offsets without opening a GPU session.
       video = document.querySelector("video");
+      inputWidth = video.videoWidth;
+      inputHeight = video.videoHeight;
       enabled = true;
       reset();
       const base = performance.now();

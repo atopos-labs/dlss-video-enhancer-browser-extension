@@ -32,14 +32,19 @@ void DownsampleLuma(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= uint2(sourceWidth, sourceHeight) / 4)) return;
     uint sum = 0;
     [unroll] for (uint y = 0; y < 4; ++y) {
-        uint row = YuvInput.Load((id.y * 4 + y) * sourceWidth + id.x * 4);
-        sum += (row & 255u) + ((row >> 8) & 255u) + ((row >> 16) & 255u) + (row >> 24);
+        uint addr = (id.y * 4 + y) * sourceWidth + id.x * 4;
+        if ((addr & 3u) == 0) {
+            uint row = YuvInput.Load(addr);
+            sum += (row & 255u) + ((row >> 8) & 255u) + ((row >> 16) & 255u) + (row >> 24);
+        } else {
+            sum += ReadByte(addr) + ReadByte(addr + 1) + ReadByte(addr + 2) + ReadByte(addr + 3);
+        }
     }
     SmallLuma[id.xy] = sum / 16.0;
 }
 
 float SamplePrevious(float2 position) {
-    return PreviousLuma.SampleLevel(LumaSampler, (position + 0.5) * 4 / float2(sourceWidth, sourceHeight), 0);
+    return PreviousLuma.SampleLevel(LumaSampler, (position + 0.5) / float2(uint2(sourceWidth, sourceHeight) / 4), 0);
 }
 
 float CameraCost(float2 shift) {

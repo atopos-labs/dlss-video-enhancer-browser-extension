@@ -10,14 +10,14 @@ window.addEventListener("message", event => {
   const channel = event.ports[0];
   const url = "http://127.0.0.1:" + port + "/frame";
   let inFlight = 0;
-  let initializedOutput;
+  let initializedConfiguration;
   let streaming = avc === true;
-  channel.onmessage = async ({ data: { id, pixels, still, layout, matrix, range, output, disableAvc, history, stream, detail } }) => {
+  channel.onmessage = async ({ data: { id, pixels, width = 1920, height = 1080, still, layout, matrix, range, output, disableAvc, history, stream, detail } }) => {
     if (disableAvc) { streaming = false; return; }
     if (!Number.isSafeInteger(id)) return;
     if (inFlight >= (streaming ? inFlightLimit : 2)) { channel.postMessage({ id, dropped: true }); return; }
     const size = pixels instanceof Blob ? pixels.size : pixels instanceof ArrayBuffer ? pixels.byteLength : 0;
-    if (size !== inputBytes) {
+    if (!supportedInput(width, height) || size !== width * height * 3 / 2) {
       channel.postMessage({ id, error: "Invalid input frame." });
       return;
     }
@@ -28,8 +28,9 @@ window.addEventListener("message", event => {
     }
     inFlight++;
     const useAvc = streaming && !still;
+    const configuration = width + "x" + height + ":" + output;
     try {
-      const query = new URLSearchParams({ id, layout, matrix, range, output, packing: useAvc ? (stream ? "avc-p" : "avc") : "lz4" });
+      const query = new URLSearchParams({ id, width, height, layout, matrix, range, output, packing: useAvc ? (stream ? "avc-p" : "avc") : "lz4" });
       if (detail) query.set("detail", String(detail));
       if (useAvc && stream) {
         query.set("epoch", stream.epoch);
@@ -48,7 +49,7 @@ window.addEventListener("message", event => {
         credentials: "omit",
         cache: "no-store",
         redirect: "error",
-        signal: AbortSignal.timeout(output === initializedOutput ? 4000 : 30000)
+        signal: AbortSignal.timeout(configuration === initializedConfiguration ? 4000 : 30000)
       });
       if (response.status === 429) {
         channel.postMessage({ id, dropped: true, dropReason: response.headers.get("X-DLSS-Drop") });
@@ -75,7 +76,7 @@ window.addEventListener("message", event => {
         throw new Error("Unexpected DLSS frame size. Rebuild the native helper for this extension version.");
       }
       if (useAvc && !avcPacket) streaming = false;
-      initializedOutput = output;
+      initializedConfiguration = configuration;
       const timing = response.headers.get("Server-Timing") ?? "";
       const nativeMs = Number(/dlss;dur=([\d.]+)/.exec(timing)?.[1]);
       const queueMs = Number(/gpuqueue;dur=([\d.]+)/.exec(timing)?.[1] ?? 0);

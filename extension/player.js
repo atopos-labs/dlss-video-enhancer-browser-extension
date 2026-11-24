@@ -12,20 +12,14 @@ const slowStreamDelayLimit = 75;
 const streamQueueLimit = 8;
 const timingFallbackStatus = "Showing the original while DLSS catches up.";
 const localFixture = location.origin === "http://127.0.0.1:18765" && location.pathname === "/tools/local.html";
-const lumaBytes = inputWidth * inputHeight;
-const chromaPlaneBytes = lumaBytes / 4;
-const planeLayouts = {
-  NV12: [{ offset: 0, stride: inputWidth }, { offset: lumaBytes, stride: inputWidth }],
-  I420: [{ offset: 0, stride: inputWidth }, { offset: lumaBytes, stride: inputWidth / 2 },
-    { offset: lumaBytes + chromaPlaneBytes, stride: inputWidth / 2 }]
-};
+let inputWidth = 0, inputHeight = 0;
+let planeLayouts;
+const waitingForSource = "Waiting for 144p–1440p widescreen SDR at normal speed.";
 let output = defaultOutput;
 const overlay = document.createElement("div");
 overlay.className = "dlss-overlay";
 overlay.hidden = true;
 const original = document.createElement("canvas");
-original.width = inputWidth;
-original.height = inputHeight;
 original.hidden = true;
 const originalDisplay = original.getContext("2d", { alpha: false });
 const canvas = document.createElement("canvas");
@@ -178,7 +172,7 @@ function metrics() {
   const seconds = (now - stats.since) / 1000;
   const sourceFps = sourceIntervals.length >= 6 ? 1000 / summary(sourceIntervals).median : null;
   return {
-    status, output, compare, seconds, eligible: stats.eligible, submitted: stats.submitted, busyDrops: stats.busyDrops,
+    status, output, inputWidth, inputHeight, compare, seconds, eligible: stats.eligible, submitted: stats.submitted, busyDrops: stats.busyDrops,
     staleDrops: stats.staleDrops, timely: stats.timely, delivered: stats.delivered,
     waitingForTiming: status === timingFallbackStatus, streaming: session?.streaming === true,
     interframe: lastShown?.interframe === true, streamFailure,
@@ -307,11 +301,12 @@ function startSession() {
   control.onDisconnect.addListener(() => {
     if (session === current) fail("Helper connection closed. Showing the original.");
   });
-  control.onMessage.addListener(({ port, token, error, inFlightLimit, streamingInFlightLimit, avc, avcInter, temporal, detail, strongDetail }) => {
+  control.onMessage.addListener(({ port, token, error, inFlightLimit, streamingInFlightLimit, avc, avcInter, temporal, detail, strongDetail, variableInput }) => {
     if (session !== current) return;
     if (error) { fail(error); return; }
     if (current.frame || !Number.isInteger(port) || !/^[a-f0-9]{64}$/.test(token)) return;
     current.streaming = avc === true && typeof VideoDecoder !== "undefined";
+    current.variableInput = variableInput === true;
     current.interframe = avcInter === true;
     current.supportsInterframe = current.interframe;
     current.temporal = temporal === true;
@@ -602,9 +597,30 @@ async function capture(meta, still) {
   if (!enabled || blocked || video.seeking || document.hidden) return;
   const player = video.closest("#movie_player");
   if (!player || player.matches(".ad-showing, .ad-interrupting") || video.mediaKeys ||
-      meta.width !== inputWidth || meta.height !== inputHeight || video.playbackRate !== 1) {
-    status = video.mediaKeys ? "Protected video. Showing the original." : "Waiting for 1080p SDR at normal speed.";
+      !supportedInput(meta.width, meta.height) || video.playbackRate !== 1) {
+    status = video.mediaKeys ? "Protected video. Showing the original." : waitingForSource;
     restore();
+    return;
+  }
+  if (meta.width !== inputWidth || meta.height !== inputHeight) {
+    reset();
+    slowSource = false;
+    inputWidth = original.width = meta.width;
+    inputHeight = original.height = meta.height;
+    const luma = inputWidth * inputHeight;
+    planeLayouts = {
+      NV12: [{offset:0, stride:inputWidth}, {offset:luma, stride:inputWidth}],
+      I420: [{offset:0, stride:inputWidth}, {offset:luma, stride:inputWidth / 2},
+        {offset:luma + luma / 4, stride:inputWidth / 2}]
+    };
+    if (session) {
+      session.warmedOutput = undefined;
+      if (session.captureBuffers) session.captureBuffers.length = 0;
+    }
+  }
+  if (meta.height >= outputProfiles.get(output).height) {
+    restore();
+    status = "Source is at or above the selected output. Showing the original.";
     return;
   }
 
@@ -652,6 +668,16 @@ async function capture(meta, still) {
       return;
     }
     const current = session;
+    if ((inputHeight !== 1080 || inputWidth !== 1920 || output === "1080p") && !current.variableInput) {
+      status = "Update the native helper to upscale this resolution.";
+      return;
+    }
+    if (source.visibleRect.width !== inputWidth || source.visibleRect.height !== inputHeight) {
+      restore();
+      status = "Decoded frame dimensions changed. Showing the original.";
+      return;
+    }
+    const inputBytes = inputWidth * inputHeight * 3 / 2;
     const pixels = current.captureBuffers?.pop() ?? new ArrayBuffer(inputBytes);
     job = { id: ++nextFrameId, generation, started, mediaTime: meta.mediaTime, still, output };
     copying++;
@@ -664,7 +690,7 @@ async function capture(meta, still) {
       return;
     }
     if (compare) job.original = source.clone();
-    const payload = { id: job.id, pixels, still, layout: source.format.toLowerCase(),
+    const payload = { id: job.id, pixels, still, width:inputWidth, height:inputHeight, layout: source.format.toLowerCase(),
       matrix: matrix === "smpte170m" || matrix === "bt470bg" ? "601" : "709",
       range: fullRange ? "full" : "limited", output };
     if (detailBoost && current.maxDetailLevel) payload.detail = Math.min(detailBoost, current.maxDetailLevel);
@@ -742,7 +768,7 @@ function setEnabled(value) {
   if (enabled === value) return;
   enabled = value;
   if (value) {
-    status = "Waiting for 1080p SDR at normal speed.";
+    status = waitingForSource;
     syncPlayer();
     watcher = setInterval(syncPlayer, 40);
   } else {
