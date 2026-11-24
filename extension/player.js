@@ -1,21 +1,35 @@
 
 const maxFrameAge = 85;
+const maxRawCaptureTime = 42;
+const streamingCaptureHeadroom = 65;
 const maxPictureGap = 150;
 const maxWarmupGap = 110;
 const minWarmupFrames = 6;
 const minWarmupTime = 250;
-const fallbackCooldown = 1800;
 const rateWindow = 5000;
 const initialStreamDelay = 95;
 const minStreamDelay = 42;
 const slowStreamDelayLimit = 75;
+const min4kStreamDelay = 75;
+const max4kStreamDelay = 95;
+const presentationSlack = 17;
 const streamQueueLimit = 8;
 const timingFallbackStatus = "Showing the original while DLSS catches up.";
+const originalPlaybackStatus = "Showing the original while DLSS recovers.";
+const initialRecoveryDelay = 650;
+const maxRecoveryDelay = 10000;
 const localFixture = location.origin === "http://127.0.0.1:18765" && location.pathname === "/tools/local.html";
 let inputWidth = 0, inputHeight = 0;
 let planeLayouts;
 const waitingForSource = "Waiting for 144p–1440p widescreen SDR at normal speed.";
 let output = defaultOutput;
+let outputChoice = defaultOutput;
+const autoOutputTiers = ["2160p", "1440p", "1080p"];
+const autoOutputTiersFor1440p = ["2160p", "1800p"];
+const autoSampleSeconds = 4;
+const autoMinDelivery = 0.94;
+let autoSample;
+let autoDownshifts = 0;
 const overlay = document.createElement("div");
 overlay.className = "dlss-overlay";
 overlay.hidden = true;
@@ -177,7 +191,7 @@ let filmDeadline;
 let streamDelay = initialStreamDelay;
 const arrivalLags = [];
 let delaySamples = 0;
-let slowSource = false;
+let slowSource;
 const sourceIntervals = [];
 let previousSourceFrame;
 let nextFrameId = 0;
@@ -185,23 +199,31 @@ let copying = 0;
 let generation = 0;
 let historyGeneration = 0;
 let lastCaptureTime = -Infinity;
-let previousCaptureDropped = false;
 let lastShown;
 let lastTimelyFrame = 0;
 let warmupStarted = 0;
 let timelyStreak = 0;
-let resumeAfter = 0;
+let keepOriginal = false;
+let recoveryAfter = 0;
+let recoveryDelay = initialRecoveryDelay;
+let recoveryReadyAt;
+let recoveryHold;
+let lastFallbackReason;
 let blocked = false;
 let retryAfter = 0;
 let status = "Disabled";
 let streamFailure;
 let stats;
-const mediaEvents = ["seeking", "seeked", "loadstart", "emptied", "resize", "encrypted", "pause", "play", "waiting", "ratechange"];
+const mediaEvents = ["seeking", "seeked", "loadstart", "emptied", "resize", "encrypted", "pause", "play", "ratechange"];
 
 function clearStats() {
+  autoSample = undefined;
+  lastFallbackReason = undefined;
   stats = { since: performance.now(), eligible: 0, submitted: 0, busyDrops: 0, staleDrops: 0,
+    startupSkips: 0, captureDeadlineDrops: 0, fallbacks: 0, recoveries: 0, abortedHandoffs: 0,
     helperDrops: 0, gpuBusyDrops: 0, supersededDrops: 0, peakInFlight: 0, timely: 0, delivered: 0, presentationTimes: [], historyFrames: 0, historyResets: 0,
-    latency: [], sync: [], native: [], capture: [], transport: [], helperQueue: [], draw: [], wireMiB: [] };
+    latency: [], sync: [], native: [], capture: [], transport: [], decode: [], helperQueue: [], draw: [], wireMiB: [],
+    presentationGaps: [], lastPresentation: undefined };
 }
 clearStats();
 
@@ -230,23 +252,26 @@ function metrics() {
   const seconds = (now - stats.since) / 1000;
   const sourceFps = sourceIntervals.length >= 6 ? 1000 / summary(sourceIntervals).median : null;
   return {
-    status, output, inputWidth, inputHeight, compare, seconds, eligible: stats.eligible, submitted: stats.submitted, busyDrops: stats.busyDrops,
+    status, output, outputChoice, autoDownshifts, inputWidth, inputHeight, compare, seconds, eligible: stats.eligible,
+    submitted: stats.submitted, busyDrops: stats.busyDrops,
     staleDrops: stats.staleDrops, timely: stats.timely, delivered: stats.delivered,
-    waitingForTiming: status === timingFallbackStatus, streaming: session?.streaming === true,
+    startupSkips: stats.startupSkips, captureDeadlineDrops: stats.captureDeadlineDrops,
+    fallbacks: stats.fallbacks, recoveries: stats.recoveries, abortedHandoffs: stats.abortedHandoffs, lastFallbackReason,
+    waitingForTiming: status === timingFallbackStatus || keepOriginal, keepOriginal, streaming: session?.streaming === true,
     interframe: lastShown?.interframe === true, streamFailure,
     temporal, temporalSupported: session?.temporal, shownHistory: lastShown?.history,
     detailBoost, maxDetailLevel: session?.maxDetailLevel, shownDetail: lastShown?.detail || 0,
     historyFrames: stats.historyFrames, historyResets: stats.historyResets,
     helperDrops: stats.helperDrops, gpuBusyDrops: stats.gpuBusyDrops, supersededDrops: stats.supersededDrops,
-    qp: lastShown?.qp, peakInFlight: stats.peakInFlight,
+    qp: lastShown?.qp, asyncNvenc: lastShown?.asyncNvenc, peakInFlight: stats.peakInFlight,
     deliveredFps: stats.delivered / seconds,
     recentFps: stats.presentationTimes.length / Math.min(rateWindow / 1000, Math.max(seconds, 1)),
     sourceFps, streamDelayMs: session?.streaming ? Math.round(streamDelay) : null,
     playing: Boolean(video && !video.paused && !video.seeking && !document.hidden),
     latencyMs: summary(stats.latency), mediaClockLagMs: summary(stats.sync),
     nativeMs: summary(stats.native), captureMs: summary(stats.capture),
-    transportMs: summary(stats.transport), helperQueueMs: summary(stats.helperQueue),
-    drawMs: summary(stats.draw), wireMiB: summary(stats.wireMiB)
+    transportMs: summary(stats.transport), decodeMs: summary(stats.decode), helperQueueMs: summary(stats.helperQueue),
+    drawMs: summary(stats.draw), wireMiB: summary(stats.wireMiB), presentationGapMs: summary(stats.presentationGaps)
   };
 }
 
@@ -267,30 +292,57 @@ function debugSnapshot() {
     inFlight:pending.size, inFlightLimit:session?.inFlightLimit, queuedForDisplay:presentationQueue.length };
 }
 
+function finishRecoveryHold() {
+  if (!recoveryHold) return;
+  clearTimeout(recoveryHold.timer);
+  recoveryHold = undefined;
+  overlay.classList.toggle("dlss-recovery-hold", false);
+  original.hidden = !compare;
+}
+
 function restore() {
   if (!overlay.hidden) updateBadge(false);
   overlay.hidden = true;
+  finishRecoveryHold();
+  recoveryReadyAt = undefined;
   lastShown = undefined;
   filmDeadline = undefined;
   resetWarmup();
   if (status === "DLSS Super Resolution active") status = "Showing the original.";
 }
 
-function displayedFrameExpired(now) {
-  return lastShown && ((!lastShown.still && now - lastShown.wall > maxPictureGap) ||
-    (video.currentTime - lastShown.media) * 1000 > maxPictureGap);
+function displayedFrameExpired(now, grace = 0) {
+  // A frame that arrived late may still bridge one missed source frame.
+  // New frames keep their normal admission deadline.
+  const holdLag = maxPictureGap + (slowSource ? 42 : 17);
+  if (lastShown && !lastShown.still && previousSourceFrame) {
+    // During a source stall the wall clock advances even though YouTube has no
+    // newer picture to reveal. Expire the canvas against actual source frames.
+    return (previousSourceFrame.mediaTime - lastShown.media) * 1000 > holdLag + grace;
+  }
+  return lastShown && ((!lastShown.still && now - lastShown.wall > maxPictureGap + grace) ||
+    (video.currentTime - lastShown.media) * 1000 > holdLag + grace);
 }
 
-function fallBackForTiming(now) {
-  if (lastShown && !session?.streaming) resumeAfter = now + fallbackCooldown;
+function hasFreshWork(now) {
+  for (const job of pending.values()) {
+    if (job.generation === generation && now - job.started < maxPictureGap) return true;
+  }
+  return false;
+}
+
+function fallBackForPlayback(message = originalPlaybackStatus, reason = "Timing") {
+  if (!keepOriginal) stats.fallbacks++;
+  lastFallbackReason = reason;
+  keepOriginal = true;
   restore();
-  status = timingFallbackStatus;
+  recoveryAfter = performance.now() + recoveryDelay;
+  recoveryDelay = Math.min(maxRecoveryDelay, recoveryDelay * 2);
+  status = message;
 }
 
 function readyToPresent(now) {
-  if (displayedFrameExpired(now)) fallBackForTiming(now);
   if (lastShown) return true;
-  if (now < resumeAfter) return false;
   if (!timelyStreak || now - lastTimelyFrame > maxWarmupGap) {
     warmupStarted = now;
     timelyStreak = 0;
@@ -300,6 +352,33 @@ function readyToPresent(now) {
   if (timelyStreak >= minWarmupFrames && now - warmupStarted >= minWarmupTime) return true;
   status = timingFallbackStatus;
   return false;
+}
+
+function readyToRecover(job, now) {
+  if (recoveryHold) return job.mediaTime >= recoveryHold.media;
+  if (now >= recoveryAfter && readyToPresent(now)) recoveryReadyAt = now;
+  status = originalPlaybackStatus;
+  return false;
+}
+
+function holdOriginalForRecovery(meta, now) {
+  if (!keepOriginal || recoveryHold || recoveryReadyAt === undefined ||
+      now - recoveryReadyAt > maxWarmupGap || meta.width !== inputWidth || meta.height !== inputHeight) return;
+  try {
+    originalDisplay.drawImage(video, 0, 0, inputWidth, inputHeight);
+  } catch {
+    fallBackForPlayback(undefined, "Capture");
+    return;
+  }
+  recoveryHold = {media:meta.mediaTime, timer:setTimeout(() => {
+    stats.abortedHandoffs++;
+    fallBackForPlayback(undefined, "Handoff deadline");
+  }, maxPictureGap)};
+  recoveryReadyAt = undefined;
+  original.hidden = false;
+  overlay.classList.toggle("dlss-recovery-hold", true);
+  overlay.hidden = false;
+  if (!place()) fallBackForPlayback(undefined, "Player layout");
 }
 
 function stopSession() {
@@ -317,12 +396,17 @@ function stopSession() {
 }
 
 function reset(event) {
+  autoSample = undefined;
+  if (!event || ["seeking", "seeked", "loadstart", "emptied", "pause", "play"].includes(event.type)) {
+    keepOriginal = false;
+    recoveryAfter = 0;
+    recoveryDelay = initialRecoveryDelay;
+  }
   restore();
   if (event?.type === "play") setZoom(false);
   clearPresentationQueue();
   sourceIntervals.length = 0;
   previousSourceFrame = undefined;
-  resumeAfter = 0;
   if (session?.decoder) {
     for (const id of session.decoder.close()) {
       pending.get(id)?.original?.close();
@@ -342,9 +426,8 @@ function reset(event) {
   generation++;
   if (event?.type !== "pause" && event?.type !== "play") historyGeneration++;
   lastCaptureTime = -Infinity;
-  previousCaptureDropped = false;
   if (["loadstart", "emptied", "resize"].includes(event?.type)) {
-    slowSource = false;
+    slowSource = undefined;
     blocked = false;
     retryAfter = 0;
   }
@@ -356,7 +439,8 @@ function reset(event) {
 }
 
 function fail(message) {
-  restore();
+  if (keepOriginal || (lastShown && !lastShown.still)) fallBackForPlayback(message, "Helper error");
+  else restore();
   stopSession();
   status = message;
   retryAfter = performance.now() + 5000;
@@ -439,6 +523,7 @@ function receive(result) {
       return;
     }
     const current = session;
+    job.packetReceived = performance.now();
     // Encoded output proves the helper is warm even when the decoder needs a
     // second packet before it releases its first picture.
     current.warmedOutput = job.output;
@@ -475,10 +560,14 @@ function receive(result) {
     job.original?.close();
     return;
   }
+  if (outputChoice === autoOutput && !autoSample && previousSourceFrame && !job.still &&
+      job.generation === generation && (result.decodedFrame || result.pixels)) startAutoSample();
   if (result.decodedFrame && !job.still && job.generation === generation &&
       enabled && video && !video.paused && !video.seeking && !document.hidden) {
     result.received = performance.now();
-    updateStreamDelay((video.currentTime - job.mediaTime) * 1000);
+    const arrivalLag = output === "2160p" && !slowSource && Number.isFinite(job.sourceDisplayTime) ?
+      result.received - job.sourceDisplayTime : (video.currentTime - job.mediaTime) * 1000;
+    updateStreamDelay(arrivalLag);
     presentationQueue.push({ job, result });
     presentationQueue.sort((a, b) => a.job.mediaTime - b.job.mediaTime);
     if (presentationQueue.length > streamQueueLimit) {
@@ -486,6 +575,9 @@ function receive(result) {
       closeFrame(discarded.job, discarded.result);
       stats.staleDrops++;
     }
+    // A late film frame can still make the next refresh. Submit it here if
+    // it is due, instead of always waiting for another animation callback.
+    if (slowSource && presentationQueue.length === 1) presentQueuedFrame(result.received);
     schedulePresentation();
     return;
   }
@@ -514,61 +606,74 @@ function updateStreamDelay(lag) {
   if (arrivalLags.length > 32) arrivalLags.shift();
   if (++delaySamples % 8 || arrivalLags.length < 8) return;
   const sorted = [...arrivalLags].sort((a, b) => a - b);
-  // Keep the known encoder quality across seeks and pause/resume. Switching
-  // quality rebuilds the native encoder, even when the video stays the same.
-  if (sourceIntervals.length >= 8) slowSource = summary(sourceIntervals).median >= 32;
-  const limit = slowSource ? slowStreamDelayLimit : initialStreamDelay;
-  // The display callback already rounds presentation up to a refresh boundary.
-  const percentile = slowSource ? 0.9 : 0.8;
-  const target = Math.max(minStreamDelay, Math.min(limit, sorted[Math.ceil(sorted.length * percentile) - 1]));
+  const is4k = output === "2160p";
+  const limit = is4k ? max4kStreamDelay : slowSource ? slowStreamDelayLimit : initialStreamDelay;
+  const percentile = is4k && !slowSource ? 0.9 : slowSource ? 0.75 : 0.8;
+  const target = Math.max(is4k ? min4kStreamDelay : minStreamDelay,
+    Math.min(limit, sorted[Math.ceil(sorted.length * percentile) - 1]));
   // Give a slow burst room quickly, then lower the delay gradually to preserve cadence.
-  streamDelay += Math.max(-5, Math.min(15, target - streamDelay));
+  streamDelay += is4k ? Math.max(-2, Math.min(5, target - streamDelay)) :
+    Math.max(-5, Math.min(15, target - streamDelay));
 }
 
 function schedulePresentation() {
-  if (presentationTick !== undefined) return;
+  if (presentationTick !== undefined || !presentationQueue.length) return;
   presentationTick = requestAnimationFrame(now => {
     presentationTick = undefined;
-    if (!video || !presentationQueue.length) return;
-    const clock = video.currentTime;
-    const due = clock - streamDelay / 1000;
-    if (now >= resumeAfter) {
-      const oldest = clock - maxPictureGap / 1000;
-      // Allow one refresh of jitter before skipping a superseded picture.
-      while (presentationQueue[0]?.job.mediaTime < oldest || presentationQueue[1]?.job.mediaTime <= due - 0.017) {
-        const expired = presentationQueue.shift();
-        closeFrame(expired.job, expired.result);
-        stats.staleDrops++;
-      }
-      const next = presentationQueue[0];
-      if (!next) return;
-      const pts = next.job.mediaTime;
-      let deadline = now + (pts - due) * 1000;
-      // Follow the spacing between film frames. Slew gently toward the audio clock
-      // when the measured transport delay changes under load.
-      if (slowSource && filmDeadline !== undefined && lastShown && pts > lastShown.media) {
-        const projected = filmDeadline + (pts - lastShown.media) * 1000;
-        if (Math.abs(deadline - projected) < 20) {
-          deadline = projected + Math.max(-1, Math.min(1, deadline - projected));
-        }
-      }
-      if (now >= deadline) {
-        presentationQueue.shift();
-        try {
-          present(next.job, next.result, true);
-          if (lastShown?.id === next.job.id) filmDeadline = slowSource ? deadline : undefined;
-        }
-        finally { closeFrame(next.job, next.result); }
-      }
-    }
-    if (presentationQueue.length) schedulePresentation();
+    presentQueuedFrame(now);
+    schedulePresentation();
   });
 }
 
+function presentQueuedFrame(now, urgent = false) {
+  if (!video) return;
+  const clock = video.currentTime;
+  const oldest = clock - maxPictureGap / 1000;
+  // Allow one refresh of jitter before skipping a superseded picture.
+  while (presentationQueue[0]?.job.mediaTime < oldest ||
+      (presentationQueue[1] && displayDeadline(presentationQueue[1].job, now, clock) <= now - presentationSlack)) {
+    const expired = presentationQueue.shift();
+    closeFrame(expired.job, expired.result);
+    stats.staleDrops++;
+  }
+  const next = presentationQueue[0];
+  if (!next) return;
+  const pts = next.job.mediaTime;
+  let deadline = displayDeadline(next.job, now, clock);
+  // Preserve film cadence while tracking the audio clock. Keep two decoded
+  // pictures from replacing each other within a single 60 Hz refresh.
+  if (slowSource && lastShown) {
+    if (filmDeadline !== undefined && pts > lastShown.media) {
+      const projected = filmDeadline + (pts - lastShown.media) * 1000;
+      if (Math.abs(deadline - projected) < 20) {
+        deadline = projected + Math.max(-1, Math.min(1, deadline - projected));
+      }
+    }
+    if (now - lastShown.wall < presentationSlack) return;
+  }
+  if (now < deadline && !urgent) return;
+  presentationQueue.shift();
+  try {
+    present(next.job, next.result, true);
+    if (lastShown?.id === next.job.id) filmDeadline = slowSource ? deadline : undefined;
+  } finally {
+    closeFrame(next.job, next.result);
+  }
+}
+
+function displayDeadline(job, now, clock) {
+  const mediaDeadline = now + (job.mediaTime - clock) * 1000 + streamDelay;
+  if (output !== "2160p" || slowSource || !Number.isFinite(job.sourceDisplayTime)) return mediaDeadline;
+  // Follow Chrome's source presentation timestamp while bounding drift from
+  // the media clock that still drives the original player's audio.
+  const sourceDeadline = job.sourceDisplayTime + streamDelay;
+  return Math.max(mediaDeadline - presentationSlack, Math.min(mediaDeadline + presentationSlack, sourceDeadline));
+}
+
 function present(job, { pixels, compressed = false, decodedFrame, nativeMs, queueMs = 0, wireBytes, error,
-    history, reference, qp, detail = 0, received = performance.now() }, buffered = false) {
+    history, reference, qp, asyncNvenc, detail = 0, received = performance.now() }, buffered = false) {
   if (job.generation !== generation) return;
-  if (lastShown && job.id < lastShown.id) {
+  if (lastShown && (job.id <= lastShown.id || job.mediaTime <= lastShown.media)) {
     stats.staleDrops++;
     return;
   }
@@ -583,18 +688,20 @@ function present(job, { pixels, compressed = false, decodedFrame, nativeMs, queu
   const lag = (video.currentTime - job.mediaTime) * 1000;
   record(stats.native, nativeMs);
   record(stats.helperQueue, queueMs);
-  record(stats.transport, received - job.sent - nativeMs - queueMs);
+  record(stats.transport, Math.max(0, (job.packetReceived ?? received) - job.sent - nativeMs - queueMs));
+  if (job.packetReceived !== undefined) record(stats.decode, received - job.packetReceived);
   record(stats.wireMiB, wireBytes / 1048576);
   const tooLate = buffered ? lag > maxPictureGap : ((!job.still && latency > maxFrameAge) || lag > maxFrameAge);
   if (tooLate || lag < -40) {
     stats.staleDrops++;
     // A late result doesn't invalidate the picture already on screen.
     const now = performance.now();
-    if (displayedFrameExpired(now)) {
-      fallBackForTiming(now);
+    const grace = output === "2160p" && hasFreshWork(now) ? (slowSource ? 42 : 17) : 0;
+    if (displayedFrameExpired(now, grace)) {
+      fallBackForPlayback();
     } else if (!lastShown) {
       if (received - lastTimelyFrame > maxWarmupGap) resetWarmup();
-      status = timingFallbackStatus;
+      status = keepOriginal ? originalPlaybackStatus : timingFallbackStatus;
     }
     return;
   }
@@ -606,7 +713,9 @@ function present(job, { pixels, compressed = false, decodedFrame, nativeMs, queu
     return;
   }
   stats.timely++;
-  if (!job.still && !buffered && !readyToPresent(received)) return;
+  // Initial streaming activation uses the queue's timing. Recovery needs a
+  // stable streak before it can hold the original for a forward-only handoff.
+  if (!job.still && (keepOriginal ? !readyToRecover(job, received) : !buffered && !readyToPresent(received))) return;
   const drawStarted = performance.now();
   try {
     if (compressed) pixels = decodeLz4(pixels, expected);
@@ -624,7 +733,12 @@ function present(job, { pixels, compressed = false, decodedFrame, nativeMs, queu
     fail(error.message);
     return;
   }
-  if (overlay.hidden) {
+  if (recoveryHold) {
+    finishRecoveryHold();
+    keepOriginal = false;
+    stats.recoveries++;
+    updateBadge(true);
+  } else if (overlay.hidden) {
     overlay.hidden = false;
     if (!place()) { restore(); return; }
     updateBadge(true);
@@ -632,7 +746,7 @@ function present(job, { pixels, compressed = false, decodedFrame, nativeMs, queu
   if (compare && lastShown?.detail !== detail) {
     processedLabel.textContent = detail === 2 ? "DLSS + Strong Detail" : detail === 1 ? "DLSS + Detail" : "DLSS";
   }
-  lastShown = { id: job.id, wall: performance.now(), media: job.mediaTime, still: job.still, history, detail, qp,
+  lastShown = { id: job.id, wall: performance.now(), media: job.mediaTime, still: job.still, history, detail, qp, asyncNvenc,
     interframe: reference !== undefined };
   zoom.hidden = !job.still;
   if (!job.still && overlay.classList.contains("dlss-zoom")) setZoom(false);
@@ -642,6 +756,8 @@ function present(job, { pixels, compressed = false, decodedFrame, nativeMs, queu
   if (!job.still) {
     trimPresentationTimes(lastShown.wall);
     stats.presentationTimes.push(lastShown.wall);
+    if (stats.lastPresentation !== undefined) record(stats.presentationGaps, lastShown.wall - stats.lastPresentation);
+    stats.lastPresentation = lastShown.wall;
   }
   record(stats.latency, lastShown.wall - job.started);
   record(stats.sync, (video.currentTime - job.mediaTime) * 1000);
@@ -649,7 +765,7 @@ function present(job, { pixels, compressed = false, decodedFrame, nativeMs, queu
   status = "DLSS Super Resolution active";
 }
 
-function frame(_, meta) {
+function frame(now, meta) {
   callback = video.requestVideoFrameCallback(frame);
   if (video.paused || video.seeking) return;
   if (previousSourceFrame && meta.presentedFrames > previousSourceFrame.presentedFrames) {
@@ -658,9 +774,13 @@ function frame(_, meta) {
     if (interval >= 6 && interval <= 250) {
       if (sourceIntervals.length === 48) sourceIntervals.shift();
       sourceIntervals.push(interval);
+      if (slowSource === undefined && sourceIntervals.length >= 3) {
+        slowSource = summary(sourceIntervals).median >= 32;
+      }
     }
   }
   previousSourceFrame = meta;
+  holdOriginalForRecovery(meta, now);
   capture(meta, false);
 }
 
@@ -675,7 +795,7 @@ async function capture(meta, still) {
   }
   if (meta.width !== inputWidth || meta.height !== inputHeight) {
     reset();
-    slowSource = false;
+    slowSource = undefined;
     inputWidth = original.width = meta.width;
     inputHeight = original.height = meta.height;
     const luma = inputWidth * inputHeight;
@@ -690,6 +810,10 @@ async function capture(meta, still) {
     }
   }
   if (meta.height >= outputProfiles.get(output).height) {
+    if (outputChoice === autoOutput) {
+      applyOutput(meta.height === 1440 ? "1800p" : "1440p");
+      return;
+    }
     restore();
     status = "Source is at or above the selected output. Showing the original.";
     return;
@@ -698,19 +822,25 @@ async function capture(meta, still) {
   if (!still) {
     const rate = session?.streaming ? 60 : 30;
     if (meta.mediaTime - lastCaptureTime < 1 / rate - 0.002) return;
-    if (previousCaptureDropped && session?.ready) stats.busyDrops++;
-    previousCaptureDropped = true;
     stats.eligible++;
     // NGX and the encoder initialize on the first request for an output.
-    const limit = session?.warmedOutput !== output ? 1 :
+    const warming = session?.warmedOutput !== output;
+    if (session?.interframe && output === "2160p" && slowSource === undefined) {
+      stats.startupSkips++;
+      return;
+    }
+    const limit = warming ? 1 :
       session.streaming ? session.inFlightLimit : Math.min(2, session.inFlightLimit);
-    if (session?.ready && session.warmedOutput !== output && !lastShown) {
+    if (session?.ready && warming && !lastShown) {
       status = "Preparing DLSS. Showing the original.";
     }
     const captureLimit = session?.streaming ? 2 : 1;
-    if (copying >= captureLimit || pending.size >= limit || [...pending.values()].some(job => job.output !== output)) return;
+    if (copying >= captureLimit || pending.size >= limit || [...pending.values()].some(job => job.output !== output)) {
+      if (warming) stats.startupSkips++;
+      else stats.busyDrops++;
+      return;
+    }
     lastCaptureTime = meta.mediaTime;
-    previousCaptureDropped = false;
   }
 
   const started = performance.now();
@@ -750,14 +880,23 @@ async function capture(meta, still) {
     }
     const inputBytes = inputWidth * inputHeight * 3 / 2;
     const pixels = current.captureBuffers?.pop() ?? new ArrayBuffer(inputBytes);
-    job = { id: ++nextFrameId, generation, started, mediaTime: meta.mediaTime, still, output };
+    job = { id: ++nextFrameId, generation, started, mediaTime: meta.mediaTime,
+      sourceDisplayTime:meta.expectedDisplayTime, still, output };
     copying++;
     pending.set(job.id, job);
     await source.copyTo(pixels, { layout });
     if (session !== current || !pending.has(job.id)) return;
-    if (generation !== job.generation || (!still && performance.now() - started > 42)) {
+    if (generation !== job.generation) {
       pending.delete(job.id);
-      stats.staleDrops++;
+      return;
+    }
+    const expired = current.streaming ?
+      (video.currentTime - meta.mediaTime) * 1000 > maxPictureGap - streamingCaptureHeadroom :
+      performance.now() - started > maxRawCaptureTime;
+    if (!still && expired) {
+      pending.delete(job.id);
+      stats.captureDeadlineDrops++;
+      if (current.blobUpload && current.captureBuffers.length < 2) current.captureBuffers.push(pixels);
       return;
     }
     if (compare) job.original = source.clone();
@@ -768,8 +907,8 @@ async function capture(meta, still) {
     if (temporal && current.temporal) {
       payload.history = { generation: historyGeneration, time: Math.max(0, Math.round(job.mediaTime * 1000000)) };
     }
-    if (!still && output === "2160p" && current.streaming && current.interframe) {
-      payload.stream = { epoch: job.generation, key: current.forceKey === true, highFidelity: slowSource };
+    if (!still && (output === "2160p" || outputChoice === autoOutput) && current.streaming && current.interframe) {
+      payload.stream = { epoch: job.generation, key: current.forceKey === true, highFidelity: output === "2160p" && slowSource };
     }
     // A Blob snapshots the bytes and travels across the extension iframe by handle.
     // Capture can reuse the backing memory as soon as that snapshot exists.
@@ -809,12 +948,14 @@ function attach(next, nextKey) {
   }
   video = next;
   key = nextKey;
-  slowSource = false;
+  slowSource = undefined;
   setZoom(false);
   reset();
   blocked = false;
   retryAfter = 0;
   clearStats();
+  autoDownshifts = 0;
+  if (outputChoice === autoOutput && output !== defaultOutput) applyOutput(defaultOutput);
   if (!video) { stopSession(); return; }
   video.parentElement.append(overlay);
   video.closest("#movie_player").append(debugHud);
@@ -830,8 +971,17 @@ function syncPlayer() {
     "|" + (next?.currentSrc || "");
   if (video !== next || key !== nextKey) attach(next, nextKey);
   const now = performance.now();
-  if (displayedFrameExpired(now)) fallBackForTiming(now);
-  if (lastShown && !place()) restore();
+  if (displayedFrameExpired(now)) {
+    // Prefer a fresh result already queued over switching to the live source.
+    presentQueuedFrame(now, true);
+    const grace = output === "2160p" && hasFreshWork(now) ? (slowSource ? 42 : 17) : 0;
+    if (displayedFrameExpired(now, grace)) fallBackForPlayback();
+  }
+  if (lastShown && !place()) {
+    if (lastShown.still) restore();
+    else fallBackForPlayback(undefined, "Player layout");
+  }
+  watchAutoOutput();
   if (compare && video?.paused && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
       !copying && !pending.size && !lastShown && performance.now() >= retryAfter && (!session || session.ready)) {
     capture({ width: video.videoWidth, height: video.videoHeight, mediaTime: video.currentTime }, true);
@@ -854,8 +1004,28 @@ function setEnabled(value) {
   }
 }
 
-function setOutput(value) {
-  const next = outputProfiles.has(value) ? value : defaultOutput;
+function startAutoSample() {
+  autoSample = {mediaTime:previousSourceFrame.mediaTime, sourceFrames:previousSourceFrame.presentedFrames,
+    delivered:stats.delivered};
+}
+
+function watchAutoOutput() {
+  if (!autoSample || !previousSourceFrame || video?.paused || video?.seeking ||
+      previousSourceFrame.mediaTime - autoSample.mediaTime < autoSampleSeconds) return;
+  const sourceFrames = previousSourceFrame.presentedFrames - autoSample.sourceFrames;
+  const delivered = stats.delivered - autoSample.delivered;
+  startAutoSample();
+  if (sourceFrames < 12 || delivered >= sourceFrames * autoMinDelivery) return;
+  const tiers = inputHeight === 1440 ? autoOutputTiersFor1440p : autoOutputTiers;
+  const next = tiers[tiers.indexOf(output) + 1];
+  if (!next || outputProfiles.get(next).height <= inputHeight) return;
+  const hadProcessedPicture = keepOriginal || stats.delivered > 0;
+  applyOutput(next);
+  autoDownshifts++;
+  if (hadProcessedPicture) fallBackForPlayback("Auto selected " + output + ". Preparing DLSS.", "Auto output");
+}
+
+function applyOutput(next) {
   if (next === output) return;
   output = next;
   reset();
@@ -865,6 +1035,16 @@ function setOutput(value) {
   canvas.height = height;
   retryAfter = 0;
   if (enabled && !blocked) status = "Waiting for " + output + " DLSS output.";
+}
+
+function setOutput(value) {
+  const next = value === autoOutput || outputProfiles.has(value) ? value : defaultOutput;
+  if (outputChoice === next) return;
+  const sameTarget = output === (next === autoOutput ? defaultOutput : next);
+  outputChoice = next;
+  autoDownshifts = 0;
+  if (sameTarget && (keepOriginal || output !== defaultOutput)) reset();
+  applyOutput(next === autoOutput ? defaultOutput : next);
 }
 
 function setCompare(value) {
@@ -890,11 +1070,15 @@ function setDetail(value) {
   clearStats();
 }
 
-document.addEventListener("visibilitychange", () => {
-  if (document.hidden) { if (!debugPanel.hidden) setDebugOpen(false); reset(); stopSession(); }
+document.addEventListener("visibilitychange", event => {
+  if (document.hidden) { if (!debugPanel.hidden) setDebugOpen(false); reset(event); stopSession(); }
   else syncPlayer();
 });
-document.addEventListener("fullscreenchange", () => { if (!overlay.hidden && !place()) restore(); });
+document.addEventListener("fullscreenchange", () => {
+  if (overlay.hidden || place()) return;
+  if (lastShown?.still) restore();
+  else fallBackForPlayback(undefined, "Fullscreen layout");
+});
 window.addEventListener("yt-navigate-start", () => { reset(); stopSession(); attach(null, ""); });
 window.addEventListener("yt-navigate-finish", syncPlayer);
 window.addEventListener("pagehide", () => { reset(); stopSession(); });

@@ -4,6 +4,7 @@ function supportedInput(width, height) {
     width % 2 === 0 && Math.abs(width * 9 - height * 16) <= 18;
 }
 const defaultOutput = "2160p";
+const autoOutput = "auto";
 const outputProfiles = new Map([
   ["1080p", { width: 1920, height: 1080, label: "Full HD (1080p)" }],
   ["1440p", { width: 2560, height: 1440, label: "2K (1440p)" }],

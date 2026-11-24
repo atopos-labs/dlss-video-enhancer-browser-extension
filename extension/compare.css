@@ -26,6 +26,11 @@
   clip-path: inset(0 0 0 var(--dlss-split));
 }
 
+.dlss-overlay.dlss-recovery-hold > .dlss-processed,
+.dlss-overlay.dlss-recovery-hold > .dlss-compare {
+  visibility: hidden;
+}
+
 .dlss-overlay.dlss-zoom canvas {
   transform: scale(2);
 }

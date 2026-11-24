@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "DLSS for YouTube",
-  "version": "0.14.0",
+  "version": "0.14.7",
   "permissions": [
     "storage",
     "nativeMessaging"

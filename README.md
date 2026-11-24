@@ -37,6 +37,9 @@ The extension handles one active tab and one RTX GPU. Input must be standard 16:
 | 2K (1440p) | 2560 × 1440 | 144p through 1080p |
 | 1800p | 3200 × 1800 | 144p through 1440p |
 | 4K (2160p), default | 3840 × 2160 | 144p through 1440p |
+| Auto (up to 4K) | Starts at 3840 × 2160 | 144p through 1440p |
+
+Choose **Auto (up to 4K)** to prioritize steady playback. If DLSS displays fewer than 94% of source frames over about four seconds of playback, Auto tries 1440p for sources up to 1080p and 1800p for 1440p sources. It can go down to 1080p for lower-resolution sources. Auto keeps the lower target for the current video when the source size allows it. The debug report shows the current target and downshift count.
 
 At 4K output, a 1080p source uses DLSS **Performance** mode and a 1440p source uses **Quality** mode. YouTube can switch source resolution during playback. If a video already meets the target, contains HDR or protected content, or Chrome blocks access to decoded frames, the player shows the original. Ads also play normally.
 
@@ -50,14 +53,18 @@ At 4K output, a 1080p source uses DLSS **Performance** mode and a 1440p source u
 
 Click the green **DLSS** badge in the top-right corner of the video to open the live report, including in fullscreen. The badge appears when a processed frame is visible. If playback falls back to the original, the green indicator disappears and an open report switches to **Picture Original**. You can also open **Debug stats** in the extension popup while the original is playing.
 
+When the processed picture expires, playback returns to the original. DLSS retries automatically once frames arrive consistently again. The player briefly holds one original picture during the switch and waits for a processed frame at the same timestamp or later. The **Recovering on original** field identifies this state.
+
 | Report field | How to read it |
 |---|---|
 | FPS · source / recent / average | Compare the decoded source cadence with processed frames drawn over the last five seconds. Average FPS covers the full measurement window. |
 | Browser frames / dropped | Chrome’s counters for the source video. The capture, stale and helper drop counters track where the extension skips work. |
-| Capture / transfer / helper queue / native helper | Compare the time spent capturing frames, transferring them, waiting for the GPU helper and processing them. Each row shows the median, 95th percentile and sample count. |
+| Capture / transfer / decode / helper queue / native helper | Compare the time spent capturing source frames, moving packets, decoding H.264, waiting for the helper and processing frames. Each row shows the median, 95th percentile and sample count. |
 | Media clock lag | How far the processed frame’s timestamp trails YouTube’s playback clock when the extension draws it. |
 
 Click the badge again to close the report, or press **Escape** while the badge or report has focus. To share a playback problem, reproduce it and select **Debug stats → Copy stats as JSON** in the extension popup. Include the snapshot, GPU model and whether the video was fullscreen in your issue.
+
+For 4K hardware streaming, **NVENC mode** confirms whether the visible frame came from the asynchronous encoder. **Startup** skips count frames held back while initializing the helper. **Capture deadline** counts frames that were already too old to send after capture.
 
 ## Measured performance
 
@@ -67,6 +74,7 @@ On an **RTX 4060 Laptop GPU**, version 0.13.0 passed 12 source-to-output combina
 |---|---|---:|---:|
 | 1080p23.976 → 4K | v0.12.1, fullscreen on a 4K 60 Hz monitor, divider on, 20 s | 23.99 | 72.5 ms |
 | 1080p60 → 4K | v0.12.0, headless Chrome, divider on, two 30 s runs | 57.22 and 59.22 | 51 and 55 ms |
+| 1080p23.976 → 4K | v0.14.7, external 4K monitor, divider on, 24 s | 23.91 | 88.6 ms |
 
 FPS counts processed pictures drawn by Chrome. Super Resolution follows the source frame rate. A 24 FPS video still has 24 distinct source frames per second. The measurements cover individual clips and hardware configurations. [Full verification report and reproduction commands](VERIFICATION.md)
 

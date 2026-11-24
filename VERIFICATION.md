@@ -2,6 +2,75 @@
 
 Tested on Windows with a GeForce RTX 4060 Laptop GPU. Earlier headless checks used NVIDIA driver 621.14 and Chrome 157.0.8103.80.
 
+## Version 0.14.7 — fixed 4K frame pacing
+
+MPCVR-Plus measures presentation timing against individual refreshes and prepares frames ahead of presentation. MPV can tune its own audio clock to the display cadence. Moonlight Web reports repeat and skip judder when decoded frames are drawn as soon as they arrive. This extension adapts its 4K buffer within 75–95 ms. At faster cadences it uses Chrome’s expected presentation timestamp and bounds it against YouTube’s media clock. Film playback keeps a steady cadence against that media clock. The fallback watchdog checks whether the source has produced a newer picture. [MPCVR-Plus pacing notes](https://github.com/HumbleUser33/MPCVR-Plus/blob/dlss5/README-DLSS5.md) · [mpv timing options](https://github.com/mpv-player/mpv/blob/master/DOCS/man/options.rst) · [Moonlight Web transport notes](https://github.com/linckosz/moonlight-web/blob/main/docs/wiki/05-Streaming-and-Transports.md) · [Video frame callback specification](https://wicg.github.io/video-rvfc/)
+
+In a deterministic replay of 240 film frames with simulated transfer and decode jitter, draws rose from 238 to 240 and draw gaps over 50.5 ms fell from 29 to 4. Media-clock lag rose from 99.8 ms to 105.8 ms at the median and from 121.6 ms to 122.2 ms at p95. Run `node tools/pacing-test.mjs` to replay the new scheduler and check the source-stall watchdog.
+
+On the physical 3840×2160 external monitor, a separate muted Chrome profile tested 1080p SDR input, fixed 4K output, Strong detail, and the comparison divider. Both 24-second samples used the same anime edit, starting at about 71 and 74 seconds respectively. Both used async NVENC on the RTX 4060 Laptop GPU. [YouTube test clip](https://www.youtube.com/watch?v=sPyd8I220GI&t=62)
+
+| Build | Source / processed frames | Processed FPS | Gaps over 50.5 ms | Fallbacks | Median / p95 picture lag |
+|---|---:|---:|---:|---:|---:|
+| v0.14.6 | 575 / 574 | 23.90 | 20 | 0 | 83.2 / 93.7 ms |
+| v0.14.7 | 576 / 574 | 23.91 | 7 | 0 | 88.6 / 118.1 ms |
+
+Earlier 4K pacing trials fell back one or two times over 24 seconds. The final settings preserved uninterrupted DLSS in the recorded film sample. These figures count distinct canvas frames and media-clock lag. The original audio clock and physical display refresh remain independent.
+
+The 60 FPS YouTube test with the same 1080p input and fixed 4K output reached 53.87 FPS with the divider on and 52.64 FPS with it off. Chrome reported 52 and 73 source drops, respectively. Browser transfer p95 was 74.5 and 71.1 ms. Median picture lag was 107.4 and 96.0 ms, with one fallback in each test. With the divider on, the extension counted 36 capture-busy skips and one helper drop. These samples show that sustained 60 FPS remains unresolved in this configuration. [60 FPS test clip](https://www.youtube.com/watch?v=aqz-KE-bpKQ)
+
+## Version 0.14.6 — adaptive output
+
+With Auto selected, the simulated player held 4K when it could keep up, switched to 1440p under sustained drops on a 1080p source, and used 1800p as the lower target for a 1440p source. The checks verified the source-size floor and the forward-only handoff when changing targets.
+
+On the RTX 4060 Laptop GPU, each of the 4K, 1800p and 1440p native runs returned 239 of 240 H.264 frames at 60 FPS input cadence. FFprobe decoded all returned frames at the requested size. The p95 loopback round trips were 22.5 ms, 24.1 ms and 20.5 ms, respectively. No Chrome playback tests ran. These tests cover the native output paths and the adaptive decision logic.
+
+## Version 0.14.5 — automatic recovery after fallback
+
+A v0.14.4 user report showed 46 processed frames before a fallback prevented further DLSS playback. The new timing policy keeps a healthy helper running and waits for a stable series of results before attempting to recover. During recovery the switch waits for a DLSS frame at or after the timestamp of the held original picture. If a matching result fails to arrive within 150 ms, the player resumes the live original and backs off before retrying.
+
+The simulated player checks verified automatic recovery, rejection of a frame older than the held picture, cancellation on seek and timeout backoff. YouTube playback was outside this check.
+
+## Version 0.14.4 — streaming activation
+
+The timing check presented the first queued streaming frame at 110 ms behind the media clock, held it across one missed film frame, and switched to the original on sustained delay. It also verified startup after a seek and rejection of reversed timestamps. The registered helper returned all 90 requested frames from a local 1080p → 4K run paced at 30 FPS. Native initialization and first-frame processing took 3.3 seconds in that run. These checks ran without a browser session.
+
+## Version 0.14.3 — stable playback fallback
+
+Timing checks ran against the production player code with a simulated video and no browser session. They verified that the player rejects older media timestamps even when their request IDs are newer, leaves a fresh picture visible after a single late result, stays on the original after a timing fallback, and clears the hold on a seek. The stream warms up before showing the processed picture. Fullscreen motion on YouTube was outside this check.
+
+## Version 0.14.2 — film playback deadlines
+
+A fullscreen v0.14.1 report confirmed async NVENC at 1080p → 4K and showed 21.8 recent FPS on a 24 FPS source. The run showed 65 startup skips, zero capture-busy skips, one capture deadline miss, 16 stale frames and zero helper drops. Median picture lag was 86.5 ms. Transfer and decode p95 were 51.2 ms and 35.1 ms.
+
+The extension now chooses the 4K encoder's cadence setting before the first streaming frame. Already-due film frames can submit a canvas draw from the decode callback, with a minimum interval between draws and the existing 150 ms age limit. The helper creates the lossless readback shader and buffers only when needed. The Windows build and simulated deadline and frame ownership checks passed. Chrome held the native session during the planned startup benchmark. Startup time and YouTube playback on this revision remain unmeasured.
+
+## Asynchronous 4K encoding
+
+The native helper uses a four-slot GPU texture and bitstream pool for predicted H.264. It submits frames in order and collects completed packets on a separate thread. The synchronous path remains available when async initialization fails or the device does not advertise async support. [NVIDIA asynchronous encoding guide](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/nvenc-video-encoder-api-prog-guide/index.html#asynchronous-mode)
+
+Two matched native A/B passes used the RTX 4060 Laptop GPU, the same moving 1080p60 fixture, 4K DLSS output, and Strong detail. Each run measured 600 requests over authenticated loopback after warmup. The saturated test allowed three requests in flight and sent the next request whenever a slot became free.
+
+| Test | Before, completed FPS | Async, completed FPS | Before, p95 round trip | Async, p95 round trip |
+|---|---:|---:|---:|---:|
+| Paced at 60 FPS | 59.29–59.59 | 59.58–59.67 | 31.2–38.7 ms | 30.8–32.0 ms |
+| Saturated | 84.44–88.87 | 126.12–126.62 | 40.7–40.9 ms | 29.8–31.2 ms |
+
+All successful 4K responses from the updated helper used async NVENC. The paced async runs dropped 3–4 requests that arrived out of capture order. The benchmark checked the reference chain. FFprobe decoded all 597 frames from the final paced run and all 599 frames from the final saturated run at 3840×2160. Lossless loopback checks also passed across 1440p → 4K → 1440p, including response checksums and authentication. These runs measured native throughput and round-trip time. YouTube frame pacing and picture lag remain unmeasured for this change.
+
+A separate 30-second async run completed 1,798 of 1,800 requests at 59.92 FPS with a 23.3 ms p95 round trip. The two dropped requests arrived out of capture order. FFprobe decoded all 1,798 returned frames at 3840×2160.
+
+```powershell
+cmd.exe /d /c tools\build.cmd build\async-nvenc
+New-Item -ItemType Directory -Force .test | Out-Null
+ffmpeg -f lavfi -i testsrc2=size=1920x1080:rate=60 -t 1 -c:v libx264 -preset ultrafast -pix_fmt yuv420p -y .test/async-input.mp4
+ffmpeg -i .test/async-input.mp4 -frames:v 60 -pix_fmt yuv420p -f rawvideo -y .test/async-1080p60.i420
+$env:DLSS_TEST_HELPER = (Resolve-Path 'build/async-nvenc/dlss-host.exe').Path
+node tools/bench-stream.mjs .test/async-1080p60.i420 .test/async-60.h264 600 60
+node tools/bench-stream.mjs .test/async-1080p60.i420 .test/async-max.h264 600 0
+ffprobe -v error -count_frames -show_entries stream=codec_name,width,height,nb_read_frames -of json .test/async-60.h264
+```
+
 ## Version 0.14.0 — player badge and debug report
 
 A muted Chrome profile on the RTX 4060 Laptop GPU processed a 1080p YouTube clip at 4K with comparison enabled. Mouse clicks opened the badge report during playback in the normal and fullscreen players. Both reported native helper timings and advancing frame counts. The local 24 FPS test also checked that the active indicator disappeared on fallback, the open report showed the original picture, and disabling the extension removed the badge. The popup export test intercepted the clipboard write and checked the JSON fields. [YouTube test clip](https://www.youtube.com/watch?v=sPyd8I220GI&t=30)

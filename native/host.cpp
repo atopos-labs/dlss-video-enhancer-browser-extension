@@ -204,7 +204,7 @@ public:
 
     bool renderVideo(const char* input, bool nv12, bool fullRange, bool bt601, const FrameTime* time = nullptr) {
         frameHasDetail = false;
-        if (!packedView) initializeVideo();
+        if (!resultView) initializeVideo();
         const Layout layout{nv12, fullRange, bt601 ? 0.299f : 0.2126f, bt601 ? 0.114f : 0.0722f,
             inputWidth, inputHeight, outputWidth, outputHeight};
         context->UpdateSubresource(yuvIn.Get(), 0, nullptr, input, 0, 0);
@@ -233,19 +233,34 @@ public:
         frameHasDetail = true;
     }
 
-    bool encodeVideo(std::string& output, UINT keyInterval = 1, bool forceKey = true, bool* key = nullptr, UINT qp = 19) {
+    bool encodeVideo(std::string& output, UINT keyInterval = 1, bool forceKey = true, bool* key = nullptr, UINT qp = 19,
+        std::future<Nvenc::Packet>* pending = nullptr) {
         if (encoderUnavailable) return false;
         try {
             auto* frame = frameHasDetail ? detailTexture.Get() : result.Get();
-            if (!encoder || encoderTexture != frame || encoderKeyInterval != keyInterval || encoderQp != qp) {
+            if (!encoder || encoderTexture != frame || encoderKeyInterval != keyInterval || encoderQp != qp ||
+                (!pending && encoder->isAsync())) {
                 encoder.reset();
                 auto initializedEncoder = std::make_unique<Nvenc>();
-                initializedEncoder->initialize(device.Get(), frame, outputWidth, outputHeight, keyInterval, qp);
+                try {
+                    initializedEncoder->initialize(device.Get(), frame, outputWidth, outputHeight, keyInterval, qp, pending != nullptr);
+                } catch (const std::exception& error) {
+                    if (!pending) throw;
+                    std::fprintf(stderr, "%s; retrying with synchronous NVENC\n", error.what());
+                    initializedEncoder = std::make_unique<Nvenc>();
+                    initializedEncoder->initialize(device.Get(), frame, outputWidth, outputHeight, keyInterval, qp);
+                }
                 encoder = std::move(initializedEncoder);
                 encoderKeyInterval = keyInterval;
                 encoderQp = qp;
                 encoderTexture = frame;
                 forceKey = true;
+            }
+            if (encoder->isAsync()) {
+                *pending = encoder->enqueue(context.Get(), frame, outputWidth, outputHeight, forceKey);
+                if (++evaluations == 1) std::fprintf(stderr, "DLSS evaluated; NVENC queued %ux%u H.264 asynchronously\n",
+                    outputWidth, outputHeight);
+                return true;
             }
             const bool idr = encoder->encode(outputWidth, outputHeight, output, forceKey);
             if (key) *key = idr;
@@ -260,6 +275,7 @@ public:
     }
 
     void readVideo(char* output) {
+        if (!packedView) initializeReadback();
         dispatch(encode.Get(), 1, frameHasDetail ? detailView.Get() : resultView.Get(), packedView.Get(), (outputWidth / 4 + 15) / 16,
             (outputHeight / 2 + 15) / 16);
         context->CopyResource(yuvStaging.Get(), yuvOut.Get());
@@ -302,27 +318,31 @@ private:
     }
 
     void initializeVideo() {
-        yuvIn = buffer(inputYuvBytes, D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS);
+        if (!decode) decode = compileShader("Decode");
+        if (!yuvView) {
+            yuvIn = buffer(inputYuvBytes, D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS);
+            layoutBuffer = buffer(sizeof(Layout), D3D11_BIND_CONSTANT_BUFFER);
+            D3D11_SHADER_RESOURCE_VIEW_DESC input{};
+            input.Format = DXGI_FORMAT_R32_TYPELESS;
+            input.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
+            input.BufferEx.NumElements = inputYuvBytes / 4;
+            input.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
+            check(device->CreateUnorderedAccessView(color.Get(), nullptr, &colorView), "Create RGB output view");
+            check(device->CreateShaderResourceView(yuvIn.Get(), &input, &yuvView), "Create YUV input view");
+        }
+        check(device->CreateShaderResourceView(result.Get(), nullptr, &resultView), "Create RGB input view");
+    }
+
+    void initializeReadback() {
+        if (!encode) encode = compileShader("Encode");
         yuvOut = buffer(outputYuvBytes, D3D11_BIND_UNORDERED_ACCESS, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS);
         yuvStaging = buffer(outputYuvBytes, 0, 0, true);
-        layoutBuffer = buffer(sizeof(Layout), D3D11_BIND_CONSTANT_BUFFER);
-        D3D11_SHADER_RESOURCE_VIEW_DESC input{};
-        input.Format = DXGI_FORMAT_R32_TYPELESS;
-        input.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
-        input.BufferEx.NumElements = inputYuvBytes / 4;
-        input.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
-        check(device->CreateShaderResourceView(yuvIn.Get(), &input, &yuvView), "Create YUV input view");
         D3D11_UNORDERED_ACCESS_VIEW_DESC packed{};
         packed.Format = DXGI_FORMAT_R32_TYPELESS;
         packed.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
         packed.Buffer.NumElements = outputYuvBytes / 4;
         packed.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
         check(device->CreateUnorderedAccessView(yuvOut.Get(), &packed, &packedView), "Create YUV output view");
-        check(device->CreateUnorderedAccessView(color.Get(), nullptr, &colorView), "Create RGB output view");
-        check(device->CreateShaderResourceView(result.Get(), nullptr, &resultView), "Create RGB input view");
-        if (decode && encode) return;
-        decode = compileShader("Decode");
-        encode = compileShader("Encode");
     }
 
     ComPtr<ID3D11ComputeShader> compileShader(const char* name) {
@@ -755,6 +775,9 @@ static int serve(std::string origin, const std::filesystem::path& runtime, const
         lastUsedDetail = detail;
         const auto start = Clock::now();
         bool encoded = false;
+        std::future<Nvenc::Packet> pendingPacket;
+        uint64_t reference = 0;
+        bool idr = false;
         try {
             if (width != currentWidth || height != currentHeight) {
                 dlss.reset();
@@ -788,11 +811,10 @@ static int serve(std::string origin, const std::filesystem::path& runtime, const
             if (interframe) {
                 const bool restart = !lastEncodedId || streamEpoch != lastStreamEpoch || (temporal && !reused) ||
                     request.get_param_value("key") == "1";
-                bool idr = false;
                 const UINT qp = request.get_param_value("fidelity") == "high" ? 16 : 19;
-                encoded = dlss->encodeVideo(response.body, videoKeyInterval, restart, &idr, qp);
+                reference = lastEncodedId;
+                encoded = dlss->encodeVideo(response.body, videoKeyInterval, restart, &idr, qp, &pendingPacket);
                 if (encoded) {
-                    response.set_header("X-DLSS-Reference", std::to_string(idr ? 0 : lastEncodedId));
                     response.set_header("X-DLSS-QP", std::to_string(qp));
                 }
                 lastEncodedId = encoded ? frameId : 0;
@@ -805,9 +827,6 @@ static int serve(std::string origin, const std::filesystem::path& runtime, const
                 response.body.resize(profile->nv12Bytes());
                 dlss->readVideo(response.body.data());
             }
-            const double queueMs = std::chrono::duration<double, std::milli>(start - queued).count();
-            response.set_header("Server-Timing", "dlss;dur=" + std::to_string(elapsed(start)) +
-                ", gpuqueue;dur=" + std::to_string(queueMs));
         } catch (const std::exception& error) {
             if (!temporal && !detail) backendError = error.what();
             std::fprintf(stderr, "%s\n", error.what());
@@ -815,8 +834,28 @@ static int serve(std::string origin, const std::filesystem::path& runtime, const
             response.set_content(error.what(), "text/plain");
             return;
         }
+        const double submitMs = elapsed(start);
         gate.unlock();
+        const bool asyncEncode = pendingPacket.valid();
+        if (asyncEncode) {
+            try {
+                auto packet = pendingPacket.get();
+                response.body = std::move(packet.bytes);
+                idr = packet.idr;
+            } catch (const std::exception& error) {
+                // A missing encoded reference invalidates later P frames. The
+                // client restarts the stream on an error rather than decoding them.
+                std::fprintf(stderr, "%s\n", error.what());
+                response.status = 503;
+                response.set_content(error.what(), "text/plain");
+                return;
+            }
+        }
+        const double queueMs = std::chrono::duration<double, std::milli>(start - queued).count();
+        response.set_header("Server-Timing", "dlss;dur=" + std::to_string(asyncEncode ? elapsed(start) : submitMs) +
+            ", gpuqueue;dur=" + std::to_string(queueMs) + (asyncEncode ? ", nvenc-async" : ""));
         if (encoded) {
+            if (interframe) response.set_header("X-DLSS-Reference", std::to_string(idr ? 0 : reference));
             response.set_header("Content-Type", "video/h264");
             return;
         }

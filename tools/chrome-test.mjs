@@ -341,7 +341,11 @@ try {
       compare, temporal:false, detailBoost:requestedDetail }) + ")", isolated.id);
     const gpu = await call("SystemInfo.getInfo");
     console.log({renderer:gpu.gpu.auxAttributes?.glRenderer, gpuDevices:gpu.gpu.devices.map(d => d.deviceString)});
-    for (const phase of ["windowed", "fullscreen", "fullscreen-alternate", "fullscreen-original"]) {
+    const phases = ["windowed", "fullscreen", "fullscreen-alternate", "fullscreen-original"];
+    const phaseFilter = process.env.DLSS_TEST_MONITOR_PHASE;
+    if (phaseFilter && !phases.includes(phaseFilter)) throw Error("Unknown monitor test phase");
+    const startAt = Number.parseInt(new URL(url).searchParams.get("t"), 10) || 30;
+    for (const phase of phaseFilter ? [phaseFilter] : phases) {
       console.log({starting:phase});
       await call("Page.bringToFront", {}, tab);
       const fullscreen = phase !== "windowed";
@@ -355,7 +359,9 @@ try {
       await run("chrome.storage.local.set(" + JSON.stringify({enabled:dlss, compare:phaseCompare}) + ")", isolated.id);
       await run(`(() => {
         const v = document.querySelector("#movie_player video.html5-main-video");
-        if (!v.seeking && Math.abs(v.currentTime - 30) > 8) v.currentTime = v.duration > 65 ? 30 : 0.5;
+        if (!v.seeking && Math.abs(v.currentTime - ${startAt}) > 8) {
+          v.currentTime = v.duration > ${startAt} + 5 ? ${startAt} : 0.5;
+        }
         v.play().catch(() => {});
       })()`, undefined, true);
       let ready = false;
@@ -528,33 +534,41 @@ try {
       const qualified = readyToPresent(base + 270);
       status = "DLSS Super Resolution active";
       overlay.hidden = false;
-      lastShown = {wall:performance.now(),media:video.currentTime,still:false};
+      const media = video.currentTime;
+      lastShown = {id:1,wall:performance.now(),media:media - 0.04,still:false};
+      const oldPictureDropped = (() => {
+        const stale = stats.staleDrops;
+        present({id:2,generation,mediaTime:media - 0.06}, {});
+        return stats.staleDrops === stale + 1 && lastShown.id === 1;
+      })();
       const sendLate = () => present({
-        generation, still:false, mediaTime:video.currentTime,
+        id:3, generation, still:false, mediaTime:video.currentTime,
         started:performance.now() - 100, sent:performance.now() - 85
       }, {nativeMs:10});
       sendLate();
       const keptAfterLate = !overlay.hidden && status === "DLSS Super Resolution active";
       lastShown.wall -= maxPictureGap + 10;
       sendLate();
-      const fellBack = overlay.hidden && status === timingFallbackStatus;
-      const cooldownHeld = !readyToPresent(resumeAfter - 1) && overlay.hidden;
-      const recoveryStart = resumeAfter;
-      const earlyRecovery = Array.from({length:6}, (_, i) => readyToPresent(recoveryStart + i * 45));
-      const qualifiedAgain = readyToPresent(recoveryStart + 270);
+      const fellBack = overlay.hidden && keepOriginal && status === originalPlaybackStatus;
+      const stayedOriginal = !readyToRecover({mediaTime:media}, base + 10000) && overlay.hidden;
+      reset({type:"resize"});
+      const survivedResize = keepOriginal && !readyToRecover({mediaTime:media}, base + 12000);
       slowSource = true;
       filmDeadline = performance.now();
       reset({type:"seeking"});
-      const seekKeptQuality = slowSource && filmDeadline === undefined;
+      const seekKeptQuality = slowSource && filmDeadline === undefined && !keepOriginal;
+      const recoveryStart = base + 13000;
+      const earlyRecovery = Array.from({length:6}, (_, i) => readyToPresent(recoveryStart + i * 45));
+      const qualifiedAgain = readyToPresent(recoveryStart + 270);
       reset({type:"loadstart"});
       const newSourceClearedQuality = !slowSource;
       enabled = false;
-      return {playing:!video.paused, earlyFrames, qualified, keptAfterLate, fellBack, cooldownHeld,
-        earlyRecovery, qualifiedAgain, seekKeptQuality, newSourceClearedQuality,
-        clearedOnReset:resumeAfter === 0 && overlay.hidden};
+      return {playing:!video.paused, earlyFrames, qualified, oldPictureDropped, keptAfterLate, fellBack, stayedOriginal,
+        survivedResize, earlyRecovery, qualifiedAgain, seekKeptQuality, newSourceClearedQuality,
+        clearedOnReset:!keepOriginal && overlay.hidden};
     })()`, isolated.id);
     if (!result.playing || result.earlyFrames.some(Boolean) || result.earlyRecovery.some(Boolean) ||
-        !["qualified", "keptAfterLate", "fellBack", "cooldownHeld", "qualifiedAgain", "seekKeptQuality",
+        !["qualified", "oldPictureDropped", "keptAfterLate", "fellBack", "stayedOriginal", "survivedResize", "qualifiedAgain", "seekKeptQuality",
           "newSourceClearedQuality", "clearedOnReset"]
           .every(key => result[key])) throw Error("Frame timing regression: " + JSON.stringify(result));
     console.log(JSON.stringify({timing:result}, null, 2));

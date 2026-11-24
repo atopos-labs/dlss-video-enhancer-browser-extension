@@ -81,6 +81,7 @@ window.addEventListener("message", event => {
       const nativeMs = Number(/dlss;dur=([\d.]+)/.exec(timing)?.[1]);
       const queueMs = Number(/gpuqueue;dur=([\d.]+)/.exec(timing)?.[1] ?? 0);
       channel.postMessage({ id, pixels: wire, avcPacket, compressed, nativeMs, queueMs, wireBytes: wire.byteLength,
+        asyncNvenc: avcPacket ? timing.includes("nvenc-async") : undefined,
         qp: Number(response.headers.get("X-DLSS-QP")) || undefined,
         history: response.headers.get("X-DLSS-History"), reference, detail: detailLevel(Number(response.headers.get("X-DLSS-Detail"))) }, [wire]);
     } catch (error) {

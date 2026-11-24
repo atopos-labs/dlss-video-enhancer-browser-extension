@@ -12,8 +12,9 @@ const copyDebug = document.querySelector("#copy-debug");
 const copyStatus = document.querySelector("#copy-status");
 let latestSnapshot;
 const settings = await chrome.storage.local.get({ enabled: false, output: defaultOutput, compare: false, temporal: false, detailBoost: false });
+outputSelect.add(new Option("Auto (up to 4K)", autoOutput));
 for (const [value, { label }] of outputProfiles) outputSelect.add(new Option(label, value));
-outputSelect.value = outputProfiles.has(settings.output) ? settings.output : defaultOutput;
+outputSelect.value = settings.output === autoOutput || outputProfiles.has(settings.output) ? settings.output : defaultOutput;
 outputSelect.disabled = false;
 toggle.checked = settings.enabled;
 toggle.disabled = false;
@@ -41,13 +42,14 @@ async function refresh() {
     }
     const detailUnavailable = report.detailBoost > report.maxDetailLevel;
     status.textContent = detailUnavailable ? "Update the helper for this Detail boost setting." :
-      report.compare && report.playing && report.waitingForTiming ?
+      report.compare && report.playing && report.waitingForTiming && !report.keepOriginal ?
         "Showing the original. Pause to compare a DLSS frame." : report.status;
     timing.hidden = !report.playing || !report.transportMs || !report.nativeMs;
     if (!timing.hidden) {
       const fps = report.sourceFps ? `${report.recentFps.toFixed(1)} of ${report.sourceFps.toFixed(1)} FPS displayed` :
         `${report.recentFps.toFixed(1)} FPS displayed`;
-      timing.textContent = fps + " · " +
+      const target = report.outputChoice === autoOutput ? "Auto → " + report.output + " · " : "";
+      timing.textContent = target + fps + " · " +
         (report.streaming ? "Hardware stream · " : "") + "Transfer " +
         Math.round(report.transportMs.median) + " ms · Helper " + Math.round(report.nativeMs.median) + " ms" +
         (report.mediaClockLagMs ? " · Picture lag " + Math.round(report.mediaClockLagMs.median) + " ms" : "");
