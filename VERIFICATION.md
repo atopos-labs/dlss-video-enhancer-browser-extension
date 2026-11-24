@@ -29,7 +29,7 @@ Original fullscreen playback presented 479 source frames in 20.0 s, with zero re
 
 DLSS frame spacing is sampled in the browser. Picture lag is measured against YouTube’s media clock at draw time. The external panel’s scanout and physical speaker timing were unmeasured. A 23.976 FPS source frame lasts about 41.7 ms, or 2.5 refreshes on the external screen. Even perfect delivery can therefore show uneven motion at 60 Hz.
 
-The updated scheduler follows source timestamp spacing for slow video and can resume from the first fresh, due streaming frame. Seeking retains the known encoder quality and clears the presentation deadline. The local Chrome regression passed seek, source-change, fallback and recovery checks. The monitor command is in the [README](README.md).
+The updated scheduler follows source timestamp spacing for slow video and can resume from the first fresh, due streaming frame. Seeking retains the known encoder quality and clears the presentation deadline. The local Chrome regression passed seek, source-change, fallback and recovery checks. The [reproduction commands](#reproduce-the-checks) include the external monitor test.
 
 ## Version 0.12.0 — 4K playback and transport fidelity
 
@@ -226,4 +226,68 @@ Chrome applied the same sequence from the popup on the public YouTube clip and p
 - In the first end-to-end runs, the extension drew 15 of 90 submissions on YouTube over 15 seconds (**1.0 FPS**) and 62 of 107 submissions on the local fixture over 10 seconds (**6.2 FPS**). The YouTube run dropped 75 stale results and 283 busy slots. Median browser transport and copying outside the helper took **49.8 ms** among displayed YouTube frames. Median capture-to-draw latency was **75.4 ms** and the picture trailed the original media clock by **79.8 ms** median. Physical audio sync was outside this test.
 - The 30 FPS target was missed. The final extension waits for four consecutive timely results before showing the 4K canvas and restores the original when frames arrive late. In the final YouTube run, the local transport timed out and the original video continued playing, seeking and entering fullscreen. The final local run drew 19 frames in 8 seconds and showed the original again when processing fell behind.
 
-See [README.md](README.md) for build and verification commands.
+Build and register the helper using the [installation instructions](README.md#build-and-install).
+
+## Reproduce the checks
+
+Run these commands in PowerShell from the repository root. The local fixture commands use FFmpeg and the browser tests use Node.js 22 or newer. Disable DLSS in other tabs before tests that use the GPU helper.
+
+```powershell
+New-Item -ItemType Directory -Force .test | Out-Null
+ffmpeg -f lavfi -i testsrc2=size=1920x1080:rate=30 -t 5 -pix_fmt yuv420p -y .test/local-test.mp4
+ffmpeg -f lavfi -i testsrc2=size=1920x1080:rate=24000/1001 -t 20 -pix_fmt yuv420p -y .test/local-24fps.mp4
+ffmpeg -i .test/local-test.mp4 -frames:v 30 -pix_fmt rgba -f rawvideo -y .test/input-1080p.rgba
+.\build\dlss-host.exe --proof .test/input-1080p.rgba .test/output-4k.rgba 2160p
+ffprobe -v error -f rawvideo -pixel_format rgba -video_size 3840x2160 -framerate 30 -count_frames -show_entries stream=width,height,nb_read_frames -of json .test/output-4k.rgba
+
+ffmpeg -i .test/local-test.mp4 -frames:v 1 -pix_fmt yuv420p -f rawvideo -y .test/input-1080p.i420
+node tools/bench.mjs .test/input-1080p.i420 35 '1440p,1800p,2160p,1440p'
+node tools/bench.mjs .test/input-1080p.i420 55 '1440p,2160p' '1,2,1'
+node tools/bench.mjs .test/input-1080p.i420 24 '2160p' '2' 'raw,lz4'
+
+node tools/chrome-test.mjs 'https://www.youtube.com/watch?v=aqz-KE-bpKQ' probe
+node tools/chrome-test.mjs 'https://www.youtube.com/watch?v=aqz-KE-bpKQ' outputs 5
+node tools/chrome-test.mjs 'https://www.youtube.com/watch?v=aqz-KE-bpKQ' compare
+node tools/chrome-test.mjs 'http://127.0.0.1:18765/tools/local.html' timing-ui
+node tools/chrome-test.mjs 'http://127.0.0.1:18765/tools/local.html' pipeline-ui
+node tools/chrome-test.mjs 'https://www.youtube.com/watch?v=PSRJfaAYkW4' popup 10
+node tools/chrome-test.mjs 'http://127.0.0.1:18765/tools/local.html' live 15
+node tools/chrome-test.mjs 'http://127.0.0.1:18765/tools/local.html?foreign' live 5
+ffmpeg -f lavfi -i testsrc2=size=1920x1080:rate=60 -t 14 -c:v libx264 -preset ultrafast -pix_fmt yuv420p -y .test/local-60fps.mp4
+.\build\dlss-host.exe --stream-proof .test/input-1080p.i420 .test/stream-1440p.h264 1440p 60
+node tools/chrome-test.mjs 'http://127.0.0.1:18765/tools/local.html?60' stream-ui 5
+ffmpeg -i .test/local-60fps.mp4 -t 2 -pix_fmt yuv420p -f rawvideo -y .test/motion.i420
+.\build\dlss-host.exe --video-proof .test/motion.i420 .test/4k-frame.nv12 2160p 60 frame nv12
+.\build\dlss-host.exe --video-proof .test/motion.i420 .test/4k-detail.nv12 2160p 60 frame-detail nv12
+.\build\dlss-host.exe --video-proof .test/motion.i420 .test/4k-detail-strong.nv12 2160p 60 frame-detail-strong nv12
+.\build\dlss-host.exe --video-proof .test/motion.i420 .test/4k-temporal.nv12 2160p 60 temporal nv12
+.\build\dlss-host.exe --video-proof .test/motion.i420 .test/4k-independent.h264 2160p 60 frame avc
+.\build\dlss-host.exe --video-proof .test/motion.i420 .test/4k-predicted.h264 2160p 60 frame avc-p
+$env:DLSS_TEST_OUTPUT = '2160p'
+$env:DLSS_REQUIRE_INTERFRAME = '1'
+node tools/chrome-test.mjs 'https://www.youtube.com/watch?v=aqz-KE-bpKQ' temporal 8
+
+# Measure first-picture wait, then 4K playback with Strong detail and the divider.
+$env:DLSS_TEST_STEADY = '1'
+$env:DLSS_TEST_DETAIL = '2'
+node tools/chrome-test.mjs 'https://www.youtube.com/watch?v=aqz-KE-bpKQ&t=30' live-compare 30
+node tools/chrome-test.mjs 'https://www.youtube.com/watch?v=sPyd8I220GI&t=30' live-compare 15
+
+# Visible, muted test on the external 4K monitor to the left of this laptop.
+# Adjust the window origin for another monitor layout.
+$env:DLSS_TEST_POSITION = '-1800,80'
+$env:DLSS_TEST_COMPARE = '1'
+node tools/chrome-test.mjs 'https://www.youtube.com/watch?v=sPyd8I220GI&t=30' monitor 15
+
+# Switch source resolutions in one muted YouTube tab, testing output changes and passthrough.
+node tools/chrome-test.mjs 'https://www.youtube.com/watch?v=sPyd8I220GI&t=15' source-ladder
+
+# Repeat with generated moving patterns and compare source and output pixels.
+foreach ($size in '256x144','426x240','640x360','854x480','1280x720','1920x1080','2560x1440') {
+  $h = $size.Split('x')[1]
+  ffmpeg -loglevel error -y -f lavfi -i "testsrc2=size=${size}:rate=24" -t 9 -c:v libx264 -preset ultrafast -pix_fmt yuv420p -colorspace bt709 -color_primaries bt709 -color_trc bt709 ".test/source-$h.mp4"
+}
+node tools/chrome-test.mjs 'http://127.0.0.1:18765/tools/local.html' source-ladder
+```
+
+The Chrome harness uses a dedicated profile under `.test` and mutes its browser audio. Set `$env:DLSS_CHROME` to an alternate Chrome executable path when needed. Register the ID printed by the harness if Chrome reports a missing host. In an ordinary YouTube tab, select the extension’s isolated world in DevTools and evaluate `metrics()` for counters and timing percentiles or `clearStats()` to start a new measurement.
