@@ -2,6 +2,12 @@
 
 Tested on Windows with a GeForce RTX 4060 Laptop GPU. Earlier headless checks used NVIDIA driver 621.14 and Chrome 157.0.8103.80.
 
+## Version 0.18.0 — FSR 1 in Chrome
+
+On the RTX 4060 Laptop GPU, a five-second muted 1080p23.976 fixture produced 120 FSR frames at 1440p (23.99 FPS). At 4K with frame generation it presented 119 base frames and 178 generated frames (59.28 FPS), with one stale drop and 76.1 ms median picture lag. Both FSR runs used zero native helper starts. These samples cover one NVIDIA GPU.
+
+`node tools/chrome-test.mjs 'http://127.0.0.1:18765/tools/local.html?site' fsr-ui` checks the two-pass shader against a known grayscale edge, playback through the popup, resizing, comparison, paused stills, and passthrough on a simulated unavailable GPU. Set `DLSS_TEST_GENERATION_UI=1` to also test live switching from FSR to the registered DLSS helper and back.
+
 ## Camera pans and frame pacing
 
 On the RTX 4060 Laptop GPU, the WebGPU pixel test translated the same textured image horizontally by −11, −6, 4, 7, and 12 pixels. Average absolute midpoint error fell from 24.85 to 0.15 on a 0–255 grayscale scale. The hard cut and appearing/disappearing title checks passed. The timing replay checks that each output tick advances the picture by 13–22 ms during uninterrupted 23.976 FPS playback on a 60 Hz clock.

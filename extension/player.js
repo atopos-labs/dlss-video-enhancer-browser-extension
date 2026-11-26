@@ -24,6 +24,7 @@ const transportFailureLimit = 3;
 const generationTarget = 60;
 const generationPeriod = 1000 / generationTarget;
 const generationActiveStatus = "WebGPU frame generation active";
+const fsrActiveStatus = "AMD FSR 1 upscaling active";
 const dlssActiveStatus = "DLSS Super Resolution active";
 const timingFallbackStatus = "Showing the original while DLSS catches up.";
 const originalPlaybackStatus = "Showing the original while DLSS recovers.";
@@ -51,11 +52,13 @@ const canvas = document.createElement("canvas");
 canvas.width = outputProfiles.get(output).width;
 canvas.height = outputProfiles.get(output).height;
 const display = canvas.getContext("2d", { alpha: false });
+const fsrCanvas = document.createElement("canvas");
+fsrCanvas.hidden = true;
 const generatedCanvas = document.createElement("canvas");
 generatedCanvas.hidden = true;
 const processedLayer = document.createElement("div");
 processedLayer.className = "dlss-processed";
-processedLayer.append(canvas, generatedCanvas);
+processedLayer.append(canvas, fsrCanvas, generatedCanvas);
 const comparison = document.createElement("div");
 comparison.className = "dlss-compare";
 comparison.hidden = true;
@@ -106,8 +109,8 @@ let debugTimer;
 function updateBadge(active) {
   if (debugHud.hasAttribute("data-active") !== active) {
     debugHud.toggleAttribute("data-active", active);
-    badge.textContent = active ? enabled ? "DLSS" : "Frame gen" : "Close stats";
-    badge.title = active ? (enabled ? dlssActiveStatus : generationActiveStatus) + " · Debug stats" : "Close debug stats";
+    badge.textContent = active ? enabled ? upscalerName() : "Frame gen" : "Close stats";
+    badge.title = active ? activeStatus() + " · Debug stats" : "Close debug stats";
     badge.setAttribute("aria-label", badge.title);
   }
   badge.hidden = !active && debugPanel.hidden;
@@ -158,7 +161,7 @@ function setSplit(value) {
   split = Math.round(Math.max(0, Math.min(100, value)));
   overlay.style.setProperty("--dlss-split", split + "%");
   handle.setAttribute("aria-valuenow", split);
-  handle.setAttribute("aria-valuetext", split + "% original, " + (100 - split) + (enabled ? "% DLSS" : "% frame generation"));
+  handle.setAttribute("aria-valuetext", split + "% original, " + (100 - split) + "% " + (enabled ? upscalerName() : "frame generation"));
 }
 
 function dragSplit(event) {
@@ -188,6 +191,11 @@ handle.addEventListener("keydown", event => {
 });
 
 let enabled = false;
+let upscaler = "dlss";
+let fsrRenderer, fsrInit, fsrError;
+function fsrEnabled() { return enabled && upscaler === "fsr"; }
+function upscalerName() { return upscaler === "fsr" ? "FSR 1" : "DLSS"; }
+function activeStatus() { return !enabled ? generationActiveStatus : fsrEnabled() ? fsrActiveStatus : dlssActiveStatus; }
 let compare = false;
 let temporal = false;
 let generationEnabled = false;
@@ -281,7 +289,7 @@ function metrics() {
   const sourceFps = sourceIntervals.length >= 6 ? 1000 / summary(sourceIntervals).median : null;
   return {
     status, hasVideo:!!video, processedVisible:!!lastShown && overlay.isConnected && !overlay.hidden,
-    dlssEnabled: enabled, output, outputChoice, autoDownshifts, inputWidth, inputHeight, compare, seconds, eligible: stats.eligible,
+    dlssEnabled: enabled && !fsrEnabled(), fsrEnabled: fsrEnabled(), output, outputChoice, autoDownshifts, inputWidth, inputHeight, compare, seconds, eligible: stats.eligible,
     submitted: stats.submitted, busyDrops: stats.busyDrops,
     staleDrops: stats.staleDrops, dependencyDrops: stats.dependencyDrops, displayDeadlineDrops: stats.displayDeadlineDrops,
     presentationOrderDrops: stats.presentationOrderDrops, timely: stats.timely, delivered: stats.delivered,
@@ -297,7 +305,7 @@ function metrics() {
     qp: lastShown?.qp, asyncNvenc: lastShown?.asyncNvenc, peakInFlight: stats.peakInFlight,
     deliveredFps: stats.delivered / seconds,
     recentFps: stats.presentationTimes.length / recentWindow,
-    sourceFps, streamDelayMs: session?.streaming || !enabled && generationLookahead() ? Math.round(playoutDelay()) : null,
+    sourceFps, streamDelayMs: session?.streaming || generationLookahead() ? Math.round(playoutDelay()) : null,
     generationEnabled, generationStatus: generationStatus(), generatedFrames: stats.generated,
     outputFps: (stats.generated + stats.delivered) / seconds,
     recentOutputFps: (generationEnabled ? stats.outputTimes.length : stats.presentationTimes.length) / recentWindow,
@@ -349,7 +357,7 @@ function restore() {
   resetInterpolation();
   filmDeadline = undefined;
   resetWarmup();
-  if (status === dlssActiveStatus || status === generationActiveStatus) status = "Showing the original.";
+  if ([dlssActiveStatus, fsrActiveStatus, generationActiveStatus].includes(status)) status = "Showing the original.";
 }
 
 function displayedFrameExpired(now, grace = 0) {
@@ -570,6 +578,8 @@ function place() {
   canvas.style.objectPosition = original.style.objectPosition = style.objectPosition;
   generatedCanvas.style.objectFit = style.objectFit;
   generatedCanvas.style.objectPosition = style.objectPosition;
+  fsrCanvas.style.objectFit = style.objectFit;
+  fsrCanvas.style.objectPosition = style.objectPosition;
   return true;
 }
 
@@ -680,7 +690,7 @@ function clearPresentationQueue() {
 }
 
 function film4k() {
-  return enabled && output === "2160p" && slowSource === true;
+  return enabled && !fsrEnabled() && output === "2160p" && slowSource === true;
 }
 
 function streamFrameAgeLimit() {
@@ -690,12 +700,13 @@ function streamFrameAgeLimit() {
 }
 
 function generationLookahead() {
-  return generationRenderer && generationInterval && (!enabled || session?.streaming) ? Math.min(95, generationInterval) : 0;
+  return generationRenderer && generationInterval && (!enabled || fsrEnabled() || session?.streaming) ? Math.min(95, generationInterval) : 0;
 }
 
 function playoutDelay() {
   const lookahead = generationLookahead();
   // The source path only buffers adjacent decoded frames and one render slot.
+  if (fsrEnabled()) return lookahead ? lookahead + 2 * generationPeriod : 0;
   if (!enabled) return lookahead ? lookahead + generationPeriod : 0;
   // The next endpoint is first needed after the base draw. Keep the full
   // source interval in the expiry checks so a short jitter spike can recover.
@@ -707,7 +718,7 @@ function generationStatus() {
   if (generationError) return "Unavailable: " + generationError;
   if (generationInterval === 0) return "Source is 30 FPS or higher";
   if (generationLookahead()) return "60 FPS target · WebGPU optical flow";
-  return enabled ? "Waiting for eligible video and hardware streaming" : "Waiting for eligible video playback";
+  return enabled && !fsrEnabled() ? "Waiting for eligible video and hardware streaming" : "Waiting for eligible video playback";
 }
 
 function resetInterpolation() {
@@ -853,14 +864,14 @@ function presentQueuedFrame(now, urgent = false, lead = 0) {
 
 function displayDeadline(job, now, clock) {
   const mediaDeadline = now + (job.mediaTime - clock) * 1000 + playoutDelay();
-  if (!enabled || output !== "2160p" || slowSource || !Number.isFinite(job.sourceDisplayTime)) return mediaDeadline;
+  if (!enabled || fsrEnabled() || output !== "2160p" || slowSource || !Number.isFinite(job.sourceDisplayTime)) return mediaDeadline;
   // Follow Chrome's source presentation timestamp while bounding drift from
   // the media clock that still drives the original player's audio.
   const sourceDeadline = job.sourceDisplayTime + streamDelay;
   return Math.max(mediaDeadline - presentationSlack, Math.min(mediaDeadline + presentationSlack, sourceDeadline));
 }
 
-function present(job, { pixels, compressed = false, decodedFrame, nativeMs, queueMs = 0, wireBytes, bridgeStart, bridgeEnd, error,
+function present(job, { pixels, compressed = false, decodedFrame, surface, nativeMs, queueMs = 0, wireBytes, bridgeStart, bridgeEnd, error,
     history, reference, qp, asyncNvenc, detail = 0, received = performance.now() }, buffered = false) {
   if (job.generation !== generation) return;
   if (lastShown && (job.id <= lastShown.id || job.mediaTime <= lastShown.media ||
@@ -878,7 +889,7 @@ function present(job, { pixels, compressed = false, decodedFrame, nativeMs, queu
   }
   const latency = received - job.started;
   const lag = (video.currentTime - job.mediaTime) * 1000;
-  if (enabled) {
+  if (enabled && !fsrEnabled()) {
     record(stats.native, nativeMs);
     record(stats.helperQueue, queueMs);
     record(stats.transport, Math.max(0, (job.packetReceived ?? received) - job.sent - nativeMs - queueMs));
@@ -897,7 +908,7 @@ function present(job, { pixels, compressed = false, decodedFrame, nativeMs, queu
     // A late result doesn't invalidate the picture already on screen.
     const now = performance.now();
     const grace = output === "2160p" && hasFreshWork(now) ? (slowSource ? 42 : 17) : 0;
-    if (!enabled) {
+    if (!enabled || fsrEnabled()) {
       if (displayedFrameExpired(now)) restore();
     } else if (displayedFrameExpired(now, grace)) {
       fallBackForPlayback();
@@ -909,8 +920,8 @@ function present(job, { pixels, compressed = false, decodedFrame, nativeMs, queu
   }
   const width = canvas.width, height = canvas.height;
   const expected = width * height * 3 / 2;
-  if (decodedFrame ? decodedFrame.displayWidth !== width || decodedFrame.displayHeight !== height :
-    !(pixels instanceof ArrayBuffer) || (!compressed && pixels.byteLength !== expected)) {
+  if (!surface && (decodedFrame ? decodedFrame.displayWidth !== width || decodedFrame.displayHeight !== height :
+    !(pixels instanceof ArrayBuffer) || (!compressed && pixels.byteLength !== expected))) {
     if (enabled) fail("Invalid DLSS frame. Showing the original.");
     else interpolationFailed("Invalid source frame");
     return;
@@ -922,14 +933,15 @@ function present(job, { pixels, compressed = false, decodedFrame, nativeMs, queu
   const drawStarted = performance.now();
   try {
     if (compressed) pixels = decodeLz4(pixels, expected);
-    const processed = decodedFrame ?? new VideoFrame(pixels, {
+    const processed = surface ?? decodedFrame ?? new VideoFrame(pixels, {
       format: "NV12", codedWidth: width, codedHeight: height,
       timestamp: Math.round(job.mediaTime * 1000000), transfer: [pixels],
       colorSpace: { primaries: "bt709", transfer: "bt709", matrix: "bt709", fullRange: false }
     });
     try {
       if (compare) originalDisplay.drawImage(job.original ?? processed, 0, 0, inputWidth, inputHeight);
-      display.drawImage(processed, 0, 0);
+      fsrCanvas.hidden = !surface;
+      if (!surface) display.drawImage(processed, 0, 0);
       generatedCanvas.hidden = true;
       generatedMedia = undefined;
       if (buffered && decodedFrame && generationLookahead()) {
@@ -940,9 +952,10 @@ function present(job, { pixels, compressed = false, decodedFrame, nativeMs, queu
         }
       }
     }
-    finally { if (!decodedFrame) processed.close(); }
+    finally { if (!decodedFrame && !surface) processed.close(); }
   } catch (error) {
-    if (enabled) fail(error.message);
+    if (fsrEnabled()) fsrFailed(error.message);
+    else if (enabled) fail(error.message);
     else interpolationFailed(error.message);
     return;
   }
@@ -957,7 +970,7 @@ function present(job, { pixels, compressed = false, decodedFrame, nativeMs, queu
     updateBadge(true);
   }
   if (compare && lastShown?.detail !== detail) {
-    processedLabel.textContent = !enabled ? "Frame generation" : detail === 2 ? "DLSS + Strong Detail" : detail === 1 ? "DLSS + Detail" : "DLSS";
+    processedLabel.textContent = !enabled ? "Frame generation" : detail === 2 ? "DLSS + Strong Detail" : detail === 1 ? "DLSS + Detail" : upscalerName();
   }
   lastShown = { id: job.id, wall: performance.now(), media: job.mediaTime, still: job.still, history, detail, qp, asyncNvenc,
     interframe: reference !== undefined };
@@ -976,7 +989,7 @@ function present(job, { pixels, compressed = false, decodedFrame, nativeMs, queu
   record(stats.latency, lastShown.wall - job.started);
   record(stats.sync, (video.currentTime - job.mediaTime) * 1000);
   record(stats.draw, lastShown.wall - drawStarted);
-  status = enabled ? dlssActiveStatus : generationActiveStatus;
+  status = activeStatus();
 }
 
 function frame(now, meta) {
@@ -1002,7 +1015,7 @@ function frame(now, meta) {
         const cadence = summary(sourceIntervals).median;
         const interval = cadence > 1000 / 30 + 0.01 ? cadence : 0;
         if (!interval && generationInterval) {
-          if (enabled) resetInterpolation();
+          if (enabled && !fsrEnabled()) resetInterpolation();
           else {
             restore();
             clearPresentationQueue();
@@ -1013,6 +1026,7 @@ function frame(now, meta) {
     }
   }
   previousSourceFrame = meta;
+  if (fsrEnabled()) { captureFsr(meta, false); return; }
   if (!enabled) { captureGenerationFrame(meta); return; }
   if (generationEnabled && generationInterval && session?.streaming) prepareInterpolation();
   holdOriginalForRecovery(meta, now);
@@ -1058,6 +1072,100 @@ function captureGenerationFrame(meta) {
 function isHdrFrame(frame) {
   const {transfer, primaries} = frame.colorSpace;
   return transfer === "pq" || transfer === "hlg" || primaries === "bt2020";
+}
+
+function releaseFsr() {
+  fsrInit = undefined;
+  fsrRenderer?.destroy();
+  fsrRenderer = undefined;
+  fsrError = undefined;
+}
+
+function fsrFailed(message) {
+  restore();
+  clearPresentationQueue();
+  releaseFsr();
+  fsrError = "FSR unavailable: " + message;
+  status = fsrError;
+}
+
+function prepareFsr() {
+  if (fsrInit || fsrError) return;
+  status = "Preparing FSR 1…";
+  const request = FsrUpscaler.create(fsrCanvas, message => {
+    if (fsrInit === request) fsrFailed(message);
+  });
+  fsrInit = request;
+  request.then(renderer => {
+    if (fsrInit === request) fsrRenderer = renderer;
+    else renderer.destroy();
+  }, error => {
+    if (fsrInit === request) fsrFailed(error.message);
+  });
+}
+
+function captureFsr(meta, still) {
+  if (document.hidden || video.seeking || blocked || fsrError) return;
+  if (outputChoice === autoOutput && supportedInput(meta.width, meta.height) && meta.height >= canvas.height) {
+    applyOutput(defaultOutput);
+  }
+  if (youtubeAd() || video.mediaKeys || video.playbackRate !== 1 ||
+      !supportedInput(meta.width, meta.height) || meta.height >= canvas.height) {
+    restore();
+    clearPresentationQueue();
+    status = video.mediaKeys ? "Protected video. Showing the original." :
+      meta.height >= canvas.height ? "Source is at or above the selected output. Showing the original." : waitingForSource;
+    return;
+  }
+  if (inputWidth !== meta.width || inputHeight !== meta.height) {
+    reset();
+    inputWidth = original.width = meta.width;
+    inputHeight = original.height = meta.height;
+  }
+  prepareFsr();
+  if (!fsrRenderer) return;
+  if (fsrCanvas.width !== canvas.width) fsrCanvas.width = canvas.width;
+  if (fsrCanvas.height !== canvas.height) fsrCanvas.height = canvas.height;
+  const started = performance.now();
+  let source, processed;
+  try {
+    const timestamp = Math.round(meta.mediaTime * 1000000);
+    source = new VideoFrame(video, {timestamp});
+    if (isHdrFrame(source)) {
+      blocked = true;
+      restore();
+      clearPresentationQueue();
+      status = "HDR video. Showing the original.";
+      return;
+    }
+    stats.eligible++;
+    if (!fsrRenderer.draw(source)) {
+      stats.busyDrops++;
+      return;
+    }
+    const job = {id:++nextFrameId, generation, started, mediaTime:meta.mediaTime, still};
+    if (generationEnabled && generationInterval && !still) prepareInterpolation();
+    if (!still && generationLookahead()) {
+      if (!fsrCanvas.hidden) {
+        restore();
+        fsrCanvas.hidden = true;
+      }
+      processed = new VideoFrame(fsrCanvas, {timestamp});
+      if (compare) { job.original = source; source = undefined; }
+      enqueuePresentation(job, {decodedFrame:processed});
+      processed = undefined;
+      schedulePresentation();
+    } else {
+      job.original = source;
+      present(job, {surface:fsrCanvas}, true);
+    }
+    if (outputChoice === autoOutput && !autoSample && previousSourceFrame && !still) startAutoSample();
+  } catch (error) {
+    fsrFailed(error.message);
+  } finally {
+    source?.close();
+    processed?.close();
+  }
 }
 
 function hasCaptureCapacity(limit, decodeAllowance) {
@@ -1302,6 +1410,7 @@ function unregisterVideoFrame() {
 }
 
 function attach(next, nextKey) {
+  releaseFsr();
   if (!debugPanel.hidden) setDebugOpen(false);
   debugHud.remove();
   if (video) {
@@ -1348,6 +1457,14 @@ function syncPlayer() {
   if (video) registerVideoFrame();
   else { status = "Waiting for a visible video."; return; }
   if (document.fullscreenElement === video) return;
+  if (fsrEnabled()) {
+    if (lastShown && (displayedFrameExpired(now) || !place())) restore();
+    watchAutoOutput();
+    if (compare && video.paused && !lastShown && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+      captureFsr({width:video.videoWidth, height:video.videoHeight, mediaTime:video.currentTime}, true);
+    }
+    return;
+  }
   if (!enabled) {
     if (lastShown && (now - lastShown.wall > Math.max(maxPictureGap, generationInterval * 2) ||
         displayedFrameExpired(now) || !place())) {
@@ -1373,8 +1490,11 @@ function syncPlayer() {
   }
 }
 
-function setEnabled(value) {
-  if (enabled === value) return;
+function setEnabled(value, backend = upscaler) {
+  if (enabled === value && upscaler === backend) return;
+  releaseFsr();
+  fsrCanvas.hidden = true;
+  upscaler = backend;
   enabled = value;
   reset();
   if (generationError) releaseInterpolation();
@@ -1385,7 +1505,7 @@ function setEnabled(value) {
   blocked = Boolean(video?.mediaKeys);
   slowSource = undefined;
   setSplit(split);
-  handle.setAttribute("aria-label", value ? "Original and DLSS comparison divider" : "Original and generated comparison divider");
+  handle.setAttribute("aria-label", value ? "Original and " + upscalerName() + " comparison divider" : "Original and generated comparison divider");
   if (value) {
     const {width, height} = outputProfiles.get(output);
     resizePresentation(width, height);
@@ -1427,7 +1547,7 @@ function watchAutoOutput() {
   const hadProcessedPicture = keepOriginal || stats.delivered > 0;
   applyOutput(next);
   autoDownshifts++;
-  if (hadProcessedPicture) fallBackForPlayback("Auto selected " + output + ". Preparing DLSS.", "Auto output");
+  if (hadProcessedPicture && !fsrEnabled()) fallBackForPlayback("Auto selected " + output + ". Preparing DLSS.", "Auto output");
 }
 
 function applyOutput(next) {
@@ -1439,7 +1559,7 @@ function applyOutput(next) {
   const { width, height } = outputProfiles.get(output);
   resizePresentation(width, height);
   retryAfter = 0;
-  if (!blocked) status = "Waiting for " + output + " DLSS output.";
+  if (!blocked) status = "Waiting for " + output + " " + upscalerName() + " output.";
 }
 
 function resizePresentation(width, height) {
@@ -1509,6 +1629,7 @@ document.addEventListener("visibilitychange", event => {
     reset(event);
     stopSession();
     releaseInterpolation();
+    releaseFsr();
     unregisterVideoFrame();
   } else { nextVideoScan = 0; syncPlayer(); }
 });
@@ -1521,7 +1642,7 @@ document.addEventListener("fullscreenchange", () => {
     return;
   }
   if (overlay.hidden || place()) return;
-  if (!enabled) {
+  if (!enabled || fsrEnabled()) {
     restore();
     clearPresentationQueue();
   } else if (lastShown?.still) restore();
@@ -1531,7 +1652,7 @@ if (youtubeSite) {
   window.addEventListener("yt-navigate-start", () => { reset(); stopSession(); attach(null, ""); });
   window.addEventListener("yt-navigate-finish", () => { nextVideoScan = 0; syncPlayer(); });
 }
-window.addEventListener("pagehide", () => { reset(); stopSession(); releaseInterpolation(); unregisterVideoFrame(); });
+window.addEventListener("pagehide", () => { reset(); stopSession(); releaseInterpolation(); releaseFsr(); unregisterVideoFrame(); });
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== "local") return;
   if (changes.output) setOutput(changes.output.newValue);
@@ -1539,16 +1660,17 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (changes.temporal) setTemporal(changes.temporal.newValue === true);
   if (changes.detailBoost) setDetail(detailLevel(changes.detailBoost.newValue));
   if (changes.frameGeneration) setFrameGeneration(changes.frameGeneration.newValue === true);
-  if (changes.enabled) setEnabled(changes.enabled.newValue === true);
+  if (changes.enabled || changes.upscaler) setEnabled(changes.enabled ? changes.enabled.newValue === true : enabled,
+    changes.upscaler ? changes.upscaler.newValue === "fsr" ? "fsr" : "dlss" : upscaler);
 });
 chrome.storage.local.get({ enabled: false, output: defaultOutput, compare: false, temporal: false, detailBoost: false,
-  frameGeneration: false }).then(settings => {
+  frameGeneration: false, upscaler: "dlss" }).then(settings => {
   setOutput(settings.output);
   setCompare(settings.compare === true);
   setTemporal(settings.temporal === true);
   setDetail(detailLevel(settings.detailBoost));
   setFrameGeneration(settings.frameGeneration === true);
-  setEnabled(settings.enabled);
+  setEnabled(settings.enabled, settings.upscaler === "fsr" ? "fsr" : "dlss");
 });
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (message.type === "dlss-debug") reply(debugSnapshot());

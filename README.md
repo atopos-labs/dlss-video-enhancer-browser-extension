@@ -1,12 +1,13 @@
 # DLSS Video Enhancer
 
-Upscale eligible Chrome videos with **NVIDIA DLSS Super Resolution** or add intermediate frames with **WebGPU**. It works inside the existing HTML5 player across websites, including YouTube and eligible embedded players. The site still handles audio, seeking, and its playback controls.
+Upscale eligible Chrome videos with **NVIDIA DLSS Super Resolution** or **AMD FSR 1**, or add intermediate frames with **WebGPU**. It works inside the existing HTML5 player across websites, including YouTube and eligible embedded players. The site still handles audio, seeking, and its playback controls.
 
 [Install](#install) · [Supported resolutions](#supported-video) · [Release notes](RELEASE_NOTES.md) · [Benchmarks](VERIFICATION.md)
 
 | Mode | What it does | What you need |
 |---|---|---|
 | DLSS Super Resolution | Upscales the video to 1080p, 1440p, 1800p, or 4K | Chrome, Windows x64, an NVIDIA RTX GPU, and the local helper |
+| AMD FidelityFX Super Resolution 1 | Upscales SDR video in the browser, optionally followed by frame generation | Hardware WebGPU available to the video page |
 | Standalone frame generation | Targets 60 FPS for SDR sources below 30 FPS at their original resolution | Chrome with hardware WebGPU |
 | DLSS + frame generation | Interpolates between DLSS-upscaled pictures | The RTX helper, H.264 hardware streaming, and hardware WebGPU |
 
@@ -14,11 +15,11 @@ Upscale eligible Chrome videos with **NVIDIA DLSS Super Resolution** or add inte
 
 ### Load the extension
 
-1. Download and extract the **source ZIP** or clone the repository. For standalone frame generation, the smaller **Chrome ZIP** also works.
+1. Download and extract the **source ZIP** or clone the repository. For FSR or standalone frame generation, the smaller **Chrome ZIP** also works.
 2. In Chrome, open `chrome://extensions`, turn on **Developer mode**, and select **Load unpacked**. Choose the folder containing `manifest.json`. This is the extracted Chrome ZIP folder, or the `extension` subfolder in the source archive or checkout.
 3. Pin **DLSS Video Enhancer** if you want quick access. Refresh any video pages you already have open. Allow site access for the pages you want to process. For local files, turn on **Allow access to file URLs** on the extension’s details page. [Chrome’s unpacked extension guide](https://developer.chrome.com/docs/extensions/get-started/tutorial/hello-world#load-unpacked)
 
-To try it now, leave **Enable DLSS Super Resolution** off and turn on **Frame generation (60 FPS)** while a 24 FPS SDR video is playing. The in-player badge and popup show the active mode.
+For browser-only upscaling, select **AMD FSR 1** under **Picture settings**, enable **Video upscaling**, and choose an output above the source resolution. Enable **Frame generation** to interpolate eligible clips below 30 FPS. The in-player badge and popup show the active mode.
 
 ### Build and register the Windows helper for DLSS
 
@@ -35,7 +36,7 @@ Keep `build\dlss-host.exe` and `build\nvngx_dlss.dll` together. Copy the 32-char
 .\tools\install-native.ps1 -ExtensionId (Read-Host 'Chrome extension ID')
 ```
 
-Play a video, enable **DLSS Super Resolution** in the popup, and select an output above the source resolution. For a first test, try **720p → 1440p**. Chrome starts the registered helper when an eligible video plays.
+Play a video, select **NVIDIA DLSS** and enable **Video upscaling** in the popup, and select an output above the source resolution. For a first test, try **720p → 1440p**. Chrome starts the registered helper when an eligible video plays.
 
 ### Update an existing installation
 
@@ -45,7 +46,7 @@ Update the files in the same unpacked extension directory, select **Reload** on 
 
 DLSS uses standard 16:9 SDR video at normal playback speed. The extension accepts decoded NV12 or I420 frames in the **144p, 240p, 360p, 480p, 720p, 1080p, and 1440p** source tiers.
 
-| DLSS output | Dimensions | Eligible source tiers |
+| Upscaled output | Dimensions | Eligible source tiers |
 |---|---:|---|
 | Full HD (1080p) | 1920 × 1080 | 144p through 720p |
 | 2K (1440p) | 2560 × 1440 | 144p through 1080p |
@@ -87,12 +88,14 @@ The standalone sample was measured in 0.17.0. The fullscreen results come from e
 
 DLSS runs NVIDIA NGX D3D11 `SuperSampling` on the local RTX GPU. Chrome Native Messaging starts the helper, and frame data travels through an authenticated connection to `127.0.0.1`. Standalone WebGPU reads decoded frames directly in Chrome and uses optical flow to interpolate them. The extension requests site access to detect video elements and draw processed frames inside the page. The release archives contain source and extension files. The build script fetches SDK dependencies separately. [Extension source](extension/) · [Windows helper](native/host.cpp) · [Release packaging](tools/package-release.ps1)
 
+FSR 1 runs a WebGPU port of AMD's spatial EASU upscaling and RCAS sharpening passes using decoded SDR frames. Chrome must expose a hardware WebGPU adapter to the page. This release was tested on NVIDIA RTX hardware. The AMD MIT notice is included with the shader. [AMD reference implementation](https://github.com/GPUOpen-Effects/FidelityFX-FSR) · [WebGPU port](extension/fsr.js)
+
 The native build pins NVIDIA DLSS SDK **310.9.16**, cpp-httplib, LZ4, and the NVENC headers. The per-frame input approach draws on the DLSS backend in `dlss5-video-player`. Project-wide licensing is pending. [Pinned dependencies](tools/fetch-deps.ps1) · [NVIDIA SDK license](https://github.com/NVIDIA/DLSS/blob/v310.9.16/LICENSE.txt) · [Reference implementation](https://github.com/2600th/dlss5-video-player/blob/c6bfdb3b2ecf8003b1d33b51b0da517459fafed0/src/DLSSBackend.cpp)
 
 To regenerate the two release ZIPs and SHA-256 checksums from the tagged source, run:
 
 ```powershell
-.\tools\package-release.ps1 -Ref v0.17.2
+.\tools\package-release.ps1 -Ref v0.18.0
 ```
 
-The assets are written to `build/release/v0.17.2/`. [GitHub release instructions](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository)
+The assets are written to `build/release/v0.18.0/`. [GitHub release instructions](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository)

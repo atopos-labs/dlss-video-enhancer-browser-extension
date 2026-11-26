@@ -12,7 +12,7 @@ function formatDebugReport(report) {
     "Source     " + size(report.videoWidth, report.videoHeight),
     "Target     " + size(report.outputWidth, report.outputHeight),
     ...(report.dlssEnabled && report.outputChoice === autoOutput ? ["Auto downshifts   " + report.autoDownshifts] : []),
-    "Picture    " + (report.processedVisible ? report.dlssEnabled ? "DLSS" : "Frame generation" : "Original"),
+    "Picture    " + (report.processedVisible ? report.fsrEnabled ? "FSR 1" : report.dlssEnabled ? "DLSS" : "Frame generation" : "Original"),
     "Extension  " + report.extensionVersion,
     "Transport  " + (report.helperReady ? report.streaming ? "H.264 hardware stream" : "Lossless NV12" : "—"),
     "NVENC mode " + (report.asyncNvenc == null ? "—" : report.asyncNvenc ? "Asynchronous" : "Synchronous"),

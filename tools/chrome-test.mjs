@@ -82,7 +82,7 @@ const run = async (expression, contextId, userGesture = false) => {
   return result.value;
 };
 
-async function setPopup(extensionId, checked, output, compare, temporal, detail, frameGeneration, expectedStatus) {
+async function setPopup(extensionId, checked, output, compare, temporal, detail, frameGeneration, expectedStatus, backend) {
   const watchTab = tab;
   const {targetId} = await call("Target.createTarget", {
     url:"chrome-extension://" + extensionId + "/popup.html", background:true
@@ -128,8 +128,15 @@ async function setPopup(extensionId, checked, output, compare, temporal, detail,
       const button = document.querySelector("#enable:enabled");
       const selector = document.querySelector("#output:enabled");
       const comparison = document.querySelector("#compare:enabled");
-      const history = document.querySelector("#temporal:enabled");
-      const detailControl = document.querySelector("#detail:enabled");
+      const history = document.querySelector("#temporal");
+      const detailControl = document.querySelector("#detail");
+      const backend = ${JSON.stringify(backend)};
+      const upscaler = document.querySelector("#upscaler:enabled");
+      if (backend && upscaler.value !== backend) {
+        upscaler.value = backend;
+        upscaler.dispatchEvent(new Event("change", {bubbles:true}));
+      }
+      if (upscaler.value === "fsr" && (!history.disabled || !detailControl.disabled)) throw Error("DLSS options active in FSR mode");
       const generation = document.querySelector("#frame-generation:enabled");
       if (!button || !selector || !comparison || !history || !detailControl || !generation) throw Error("Popup controls unavailable");
       const previousOutput = selector.value;
@@ -171,7 +178,7 @@ try {
   ({sessionId:tab} = await call("Target.attachToTarget", {targetId, flatten:true}));
   await call("Runtime.enable", {}, tab);
   await call("Network.enable", {}, tab);
-  if (mode === "generation-source") await setPopup(id, false, undefined, false, false, 0, false);
+  if (mode === "generation-source" || mode === "fsr-ui") await setPopup(id, false, undefined, false, false, 0, false, undefined, "dlss");
   if (monitorTest) await call("Page.bringToFront", {}, tab);
   await call("Page.navigate", {url}, tab);
   let isolated;
@@ -368,6 +375,64 @@ try {
         !(result.titleError < 4 && result.disappearanceError < 4)) {
       throw Error("Motion interpolation, cut handling, or overlay protection failed");
     }
+  } else if (mode === "fsr-ui") {
+    const edge = await run(`(async () => {
+      const source = document.createElement("canvas"), target = document.createElement("canvas");
+      source.width = source.height = 16;
+      target.width = target.height = 32;
+      const paint = source.getContext("2d");
+      paint.fillStyle = "#303030"; paint.fillRect(0, 0, 16, 16);
+      paint.fillStyle = "#a0a0a0"; paint.fillRect(8, 0, 8, 16);
+      const renderer = await FsrUpscaler.create(target), frame = new VideoFrame(source, {timestamp:0});
+      try {
+        renderer.draw(frame);
+        const sample = document.createElement("canvas").getContext("2d", {willReadFrequently:true});
+        sample.drawImage(target, 0, 0);
+        return [...sample.getImageData(12, 10, 8, 1).data].filter((_, i) => i % 4 === 0);
+      } finally { frame.close(); renderer.destroy(); }
+    })()`, isolated.id);
+    const expected = [48,48,44,58,151,164,160,160];
+    if (edge.some((value,i) => Math.abs(value - expected[i]) > 3)) throw Error("Unexpected FSR edge: " + edge);
+    await run("globalThis.helperStarts = 0; const originalStart = startSession; startSession = () => { helperStarts++; originalStart(); };", isolated.id);
+    async function waitForFsr(expression) {
+      for (let i = 0; i < 100; i++) {
+        if (await run(expression, isolated.id)) return;
+        await delay(100);
+      }
+      throw Error("FSR check failed: " + expression + " " + JSON.stringify(await run("debugSnapshot()", isolated.id)));
+    }
+    try {
+      await setPopup(id, true, "1440p", true, undefined, undefined, false, undefined, "fsr");
+      await waitForFsr("lastShown && !fsrCanvas.hidden && !overlay.hidden && fsrCanvas.height === 1440 && processedLabel.textContent === 'FSR 1'");
+      await run("clearStats()", isolated.id);
+      await delay(5000);
+      const plain = await run("debugSnapshot()", isolated.id);
+      if (!plain.fsrEnabled || plain.helperReady || plain.submitted || plain.deliveredFps < 18) throw Error("FSR delivery failed");
+      await setPopup(id, true, "2160p", true, undefined, undefined, true, "AMD FSR 1 upscaling active");
+      await waitForFsr("canvas.height === 2160 && stats.generated >= 10 && !overlay.hidden");
+      await run("clearStats()", isolated.id);
+      await delay(5000);
+      const combined = await run("debugSnapshot()", isolated.id);
+      if (!combined.generatedFrames || combined.presentationOrderDrops || await run("helperStarts", isolated.id)) throw Error("FSR plus generation failed");
+      console.log(JSON.stringify({plain,combined}));
+      await run("video.pause()", isolated.id);
+      await waitForFsr("lastShown?.still && !overlay.hidden && !fsrCanvas.hidden");
+      if (process.env.DLSS_TEST_GENERATION_UI === "1") {
+        await run("video.play()", isolated.id);
+        await setPopup(id, true, "1440p", true, false, 0, false, undefined, "dlss");
+        await waitForFsr("session?.ready && stats.delivered >= 2 && !fsrRenderer && fsrCanvas.hidden");
+        await setPopup(id, true, "1440p", true, undefined, undefined, false, undefined, "fsr");
+        await waitForFsr("!session && lastShown && !fsrCanvas.hidden && status === fsrActiveStatus");
+      }
+      await setPopup(id, false, undefined, false, undefined, undefined, false);
+      await run('FsrUpscaler.create = async () => { throw Error("Hardware WebGPU is unavailable"); }', isolated.id);
+      await setPopup(id, true, undefined, false, undefined, undefined, false);
+      await run("video.play()", isolated.id);
+      await waitForFsr("fsrError && overlay.hidden && !session && !video.paused && status.includes('Hardware WebGPU is unavailable')");
+    } finally {
+      await setPopup(id, false, undefined, false, false, 0, false, undefined, "dlss");
+    }
+    await waitForFsr("!session && !fsrRenderer && overlay.hidden");
   } else if (mode === "generation-source") {
     async function waitForState(description, expression, attempts = 60) {
       for (let attempt = 0; attempt < attempts; attempt++) {

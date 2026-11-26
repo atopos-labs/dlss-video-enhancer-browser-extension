@@ -1,5 +1,6 @@
 const toggle = document.querySelector("#enable");
 const outputSelect = document.querySelector("#output");
+const upscaler = document.querySelector("#upscaler");
 const compare = document.querySelector("#compare");
 const temporal = document.querySelector("#temporal");
 const generation = document.querySelector("#frame-generation");
@@ -14,24 +15,35 @@ const copyDebug = document.querySelector("#copy-debug");
 const copyStatus = document.querySelector("#copy-status");
 let latestSnapshot;
 const settings = await chrome.storage.local.get({ enabled: false, output: defaultOutput, compare: false, temporal: false,
-  detailBoost: false, frameGeneration: false });
+  detailBoost: false, frameGeneration: false, upscaler: "dlss" });
 outputSelect.add(new Option("Auto (up to 4K)", autoOutput));
 for (const [value, { label }] of outputProfiles) outputSelect.add(new Option(label, value));
 outputSelect.value = settings.output === autoOutput || outputProfiles.has(settings.output) ? settings.output : defaultOutput;
 outputSelect.disabled = false;
 toggle.checked = settings.enabled;
 toggle.disabled = false;
+upscaler.value = settings.upscaler === "fsr" ? "fsr" : "dlss";
+upscaler.disabled = false;
 compare.checked = settings.compare;
 compare.disabled = false;
 compare.addEventListener("change", () => chrome.storage.local.set({ compare: compare.checked }));
 temporal.checked = settings.temporal;
-temporal.disabled = false;
 temporal.addEventListener("change", () => chrome.storage.local.set({ temporal: temporal.checked }));
 generation.checked = settings.frameGeneration;
 generation.disabled = false;
 generation.addEventListener("change", () => chrome.storage.local.set({ frameGeneration: generation.checked }));
 detail.value = String(detailLevel(settings.detailBoost));
-detail.disabled = false;
+function showUpscaler() {
+  const fsr = upscaler.value === "fsr";
+  detail.disabled = temporal.disabled = fsr;
+  document.querySelector("#upscaler-description").textContent = fsr ?
+    "AMD FSR 1 · Browser GPU, no helper required" : "NVIDIA DLSS · RTX helper";
+}
+showUpscaler();
+upscaler.addEventListener("change", () => {
+  showUpscaler();
+  chrome.storage.local.set({upscaler:upscaler.value});
+});
 detail.addEventListener("change", () => chrome.storage.local.set({ detailBoost: Number(detail.value) }));
 toggle.addEventListener("change", () => chrome.storage.local.set({ enabled: toggle.checked }));
 outputSelect.addEventListener("change", () => chrome.storage.local.set({ output: outputSelect.value }));
@@ -64,8 +76,9 @@ async function refresh() {
     status.textContent = detailUnavailable ? "Update the helper for this Detail boost setting." :
       report.compare && report.playing && report.waitingForTiming && !report.keepOriginal ?
         "Showing the original. Pause to compare a DLSS frame." : report.status;
-    const sourceGeneration = !report.dlssEnabled && report.generationEnabled;
-    timing.hidden = !report.playing || (sourceGeneration ? !report.generatedFrames : !report.transportMs || !report.nativeMs);
+    const sourceGeneration = !report.dlssEnabled && !report.fsrEnabled && report.generationEnabled;
+    timing.hidden = !report.playing || (report.fsrEnabled ? !report.processedVisible :
+      sourceGeneration ? !report.generatedFrames : !report.transportMs || !report.nativeMs);
     if (!timing.hidden) {
       const fps = report.generationEnabled && report.generatedFrames && report.sourceFps ?
         `${report.recentOutputFps.toFixed(1)} FPS displayed · ${report.sourceFps.toFixed(1)} FPS source` :
@@ -74,7 +87,7 @@ async function refresh() {
       const lag = report.outputLagMs ?? report.mediaClockLagMs;
       const lagText = lag ? " · Picture lag " + Math.round(lag.median) + " ms" : "";
       const target = report.outputChoice === autoOutput ? "Auto → " + report.output + " · " : "";
-      timing.textContent = sourceGeneration ? fps + lagText : target + fps + " · " +
+      timing.textContent = report.fsrEnabled || sourceGeneration ? target + fps + lagText : target + fps + " · " +
         (report.streaming ? "Hardware stream · " : "") + "Transfer " +
         Math.round(report.transportMs.median) + " ms · Helper " + Math.round(report.nativeMs.median) + " ms" + lagText;
     }
