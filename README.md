@@ -11,6 +11,8 @@ Upscale eligible Chrome videos with **NVIDIA DLSS Super Resolution** or **AMD FS
 | Standalone frame generation | Targets 60 FPS for SDR sources below 30 FPS at their original resolution | Chrome with hardware WebGPU |
 | DLSS + frame generation | Interpolates between DLSS-upscaled pictures | The RTX helper, H.264 hardware streaming, and hardware WebGPU |
 
+With both switches enabled, DLSS or FSR 1 first upscales the decoded video frames to the selected output resolution. Frame generation then interpolates between those upscaled frames immediately before display. With upscaling off, frame generation uses the source resolution.
+
 ## Install
 
 ### Load the extension

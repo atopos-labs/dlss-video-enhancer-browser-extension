@@ -293,6 +293,23 @@ try {
     console.log(JSON.stringify({frame}, null, 2));
   }
 
+  if (mode === "fsr-ui" || mode === "generation-source") {
+    await run(`(() => {
+      globalThis.framegenInputChecks = 0;
+      globalThis.framegenInputMismatch = false;
+      const draw = FrameInterpolator.prototype.draw;
+      FrameInterpolator.prototype.draw = function(next, ...args) {
+        const rendered = draw.call(this, next, ...args);
+        if (rendered && enabled) {
+          framegenInputChecks++;
+          const {width, height} = outputProfiles.get(output);
+          framegenInputMismatch ||= [this.previous, next].some(frame =>
+            frame.displayWidth !== width || frame.displayHeight !== height);
+        }
+        return rendered;
+      };
+    })()`, isolated.id);
+  }
   if (mode === "generation-proof") {
     await call("Log.enable", {}, tab);
     const result = await run(`(async () => {
@@ -410,6 +427,7 @@ try {
       if (!plain.fsrEnabled || plain.helperReady || plain.submitted || plain.deliveredFps < 18) throw Error("FSR delivery failed");
       await setPopup(id, true, "2160p", true, undefined, undefined, true, "AMD FSR 1 upscaling active");
       await waitForFsr("canvas.height === 2160 && stats.generated >= 10 && !overlay.hidden");
+      if (!await run("framegenInputChecks > 0 && !framegenInputMismatch", isolated.id)) throw Error("FSR frame generation requires two upscaled inputs");
       await run("clearStats()", isolated.id);
       await delay(5000);
       const combined = await run("debugSnapshot()", isolated.id);
@@ -485,6 +503,7 @@ try {
       await setPopup(id, true, "2160p", true, false, 0, true);
       await waitForState("Combined DLSS and frame generation did not activate", `enabled && session?.ready &&
         lastShown?.interframe && stats.generated >= 10 && canvas.height === 2160`, 190);
+      if (!await run("framegenInputChecks > 0 && !framegenInputMismatch", isolated.id)) throw Error("DLSS frame generation requires two upscaled inputs");
       await delay(1500);
       await run("clearStats()", isolated.id);
       await delay(5000);
