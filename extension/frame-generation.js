@@ -20,9 +20,42 @@ const interpolationLuma = `
   return vec4f(dot(color.rgb, vec3f(0.2126, 0.7152, 0.0722)), 0, 0, 1);
 }`;
 
+// Score whole-picture translations once per pair. Local tile searches alone
+// can settle on unrelated vectors during pans over repeating detail.
+const interpolationPanCosts = `
+@group(0) @binding(0) var previous: texture_2d<f32>;
+@group(0) @binding(1) var next: texture_2d<f32>;
+@fragment fn fragment(in: VertexOutput) -> @location(0) vec4f {
+  let delta = vec2i(in.position.xy) - vec2i(15);
+  let size = vec2i(textureDimensions(previous));
+  var cost = 0.0;
+  for (var y = 0; y < 6; y++) {
+    for (var x = 0; x < 8; x++) {
+      let p = vec2i(16) + (size - 32) * vec2i(2*x+1, 2*y+1) / vec2i(16,12);
+      cost += min(0.15, abs(textureLoad(previous, p, 0).r - textureLoad(next, p + delta, 0).r));
+    }
+  }
+  return vec4f(cost / 48.0 + 0.0002 * length(vec2f(delta)), 0, 0, 1);
+}`;
+
+const interpolationPan = `
+@group(0) @binding(0) var costs: texture_2d<f32>;
+@fragment fn fragment() -> @location(0) vec4f {
+  var winner = vec2i(15);
+  var best = textureLoad(costs, winner, 0).r;
+  for (var y = 0; y < 31; y++) {
+    for (var x = 0; x < 31; x++) {
+      let cost = textureLoad(costs, vec2i(x,y), 0).r;
+      if (cost < best) { best = cost; winner = vec2i(x,y); }
+    }
+  }
+  return vec4f(vec2f(winner - 15), 0, 1);
+}`;
+
 const interpolationMotion = `
 @group(0) @binding(0) var previous: texture_2d<f32>;
 @group(0) @binding(1) var next: texture_2d<f32>;
+@group(0) @binding(2) var camera: texture_2d<f32>;
 
 fn luma(image: texture_2d<f32>, p: vec2i) -> f32 {
   return textureLoad(image, clamp(p, vec2i(0), vec2i(textureDimensions(image)) - 1), 0).r;
@@ -40,13 +73,17 @@ fn matchCost(origin: texture_2d<f32>, destination: texture_2d<f32>, p: vec2i, de
   return error / 9.0 + 0.0015 * length(vec2f(delta));
 }
 
-fn search(origin: texture_2d<f32>, destination: texture_2d<f32>, p: vec2i) -> vec2f {
+fn search(origin: texture_2d<f32>, destination: texture_2d<f32>, p: vec2i, pan: vec2i) -> vec2f {
   var winner = vec2i(0);
   var score = matchCost(origin, destination, p, winner);
+  if (score == 0.0) { return vec2f(0); }
+  let panCost = matchCost(origin, destination, p, pan);
+  if (panCost < score) { winner = pan; score = panCost; }
   for (var radius = 8; radius >= 1; radius /= 2) {
     let center = winner;
     for (var y = -1; y <= 1; y++) {
       for (var x = -1; x <= 1; x++) {
+        if (x == 0 && y == 0) { continue; }
         let candidate = center + vec2i(x, y) * radius;
         let cost = matchCost(origin, destination, p, candidate);
         if (cost < score) { winner = candidate; score = cost; }
@@ -58,7 +95,8 @@ fn search(origin: texture_2d<f32>, destination: texture_2d<f32>, p: vec2i) -> ve
 
 @fragment fn fragment(in: VertexOutput) -> @location(0) vec4f {
   let p = vec2i(in.uv * vec2f(textureDimensions(previous)));
-  return vec4f(search(previous, next, p), search(next, previous, p));
+  let pan = vec2i(textureLoad(camera, vec2i(0), 0).xy);
+  return vec4f(search(previous, next, p, pan), search(next, previous, p, -pan));
 }`;
 
 const interpolationCut = `
@@ -157,8 +195,9 @@ class FrameInterpolator {
     const device = await adapter.requestDevice();
     try {
       const format = navigator.gpu.getPreferredCanvasFormat();
-      const shaders = [interpolationLuma, interpolationMotion, interpolationCut, interpolationDisocclusion, interpolationDraw];
-      const targetFormats = ["rgba8unorm", "rgba16float", "rgba8unorm", "r8unorm", format];
+      const shaders = [interpolationLuma, interpolationMotion, interpolationCut, interpolationDisocclusion, interpolationDraw,
+        interpolationPanCosts, interpolationPan];
+      const targetFormats = ["r8unorm", "rgba16float", "rgba8unorm", "r8unorm", format, "r16float", "rgba16float"];
       const pipelines = await Promise.all(shaders.map(async (source, index) => {
         const module = device.createShaderModule({ code: interpolationVertex + "\n" + source });
         const compilation = await module.getCompilationInfo();
@@ -188,7 +227,9 @@ class FrameInterpolator {
     this.sampler = device.createSampler({ minFilter:"linear", magFilter:"linear" });
     const texture = (size, format) => device.createTexture({ size, format,
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
-    this.luma = [texture([256,144], "rgba8unorm"), texture([256,144], "rgba8unorm")];
+    this.luma = [texture([256,144], "r8unorm"), texture([256,144], "r8unorm")];
+    this.panCosts = texture([31,31], "r16float");
+    this.camera = texture([1,1], "rgba16float");
     this.motion = texture([32,18], "rgba16float");
     this.cut = texture([1,1], "rgba8unorm");
     this.disocclusion = texture([32,18], "r8unorm");
@@ -197,6 +238,8 @@ class FrameInterpolator {
   }
 
   remember(frame, id) {
+    this.previousLumaReady = this.nextId === id;
+    if (this.previousLumaReady) this.luma.reverse();
     this.previous?.close();
     this.previous = frame.clone();
     this.previousId = id;
@@ -222,9 +265,11 @@ class FrameInterpolator {
     const encoder = device.createCommandEncoder();
     if (nextId !== this.nextId) {
       const luma = this.luma.map(texture => texture.createView());
-      this.renderPass(encoder, this.pipelines[0], this.luma[0], [this.sampler, previousTexture]);
+      if (!this.previousLumaReady) this.renderPass(encoder, this.pipelines[0], this.luma[0], [this.sampler, previousTexture]);
       this.renderPass(encoder, this.pipelines[0], this.luma[1], [this.sampler, nextTexture]);
-      this.renderPass(encoder, this.pipelines[1], this.motion, luma);
+      this.renderPass(encoder, this.pipelines[5], this.panCosts, luma);
+      this.renderPass(encoder, this.pipelines[6], this.camera, [this.panCosts.createView()]);
+      this.renderPass(encoder, this.pipelines[1], this.motion, [...luma, this.camera.createView()]);
       this.renderPass(encoder, this.pipelines[2], this.cut, [...luma, this.motion.createView()]);
       this.renderPass(encoder, this.pipelines[3], this.disocclusion, [...luma, this.motion.createView()]);
       this.nextId = nextId;

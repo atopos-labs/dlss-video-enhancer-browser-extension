@@ -182,4 +182,36 @@ const generationCadence = vm.runInContext(`(() => {
   });
 })()`, context);
 assert.deepEqual(Array.from(generationCadence), [true, true, false, false]);
+// Measure picture-time advances, since an FPS counter also counts near-duplicates.
+const advances = vm.runInContext(`(() => {
+  enabled = false;
+  keepOriginal = false;
+  overlay.hidden = false;
+  generationInterval = 1000 * 1001 / 24000;
+  generationRenderer = {draw: () => true};
+  generatedMedia = nextGenerationTick = undefined;
+  lastShown = {id:0, media:0, wall:0};
+  presentationQueue.length = 0;
+  for (let id = 1; id <= 72; id++) {
+    presentationQueue.push({job:{id, mediaTime:id * generationInterval / 1000},
+      result:{decodedFrame:{close() {}}}});
+  }
+  present = job => {
+    lastShown = {id:job.id, media:job.mediaTime, wall:performance.now()};
+    generatedMedia = undefined;
+  };
+  const steps = [];
+  let previous = 0;
+  for (let tick = 1; tick <= 175; tick++) {
+    const now = tick * generationPeriod;
+    video.currentTime = (now + playoutDelay() + 4) / 1000;
+    presentInterpolationTick(now);
+    const media = generatedMedia ?? lastShown.media;
+    steps.push((media - previous) * 1000);
+    previous = media;
+  }
+  return steps;
+})()`, context);
+assert.ok(Math.min(...advances) > 13 && Math.max(...advances) < 22,
+  "23.976 FPS pan should advance evenly across each pair's two or three display slots");
 console.log(JSON.stringify({ordinary: result, bursts: burstResult}, null, 2));

@@ -2,6 +2,14 @@
 
 Tested on Windows with a GeForce RTX 4060 Laptop GPU. Earlier headless checks used NVIDIA driver 621.14 and Chrome 157.0.8103.80.
 
+## Camera pans and frame pacing
+
+On the RTX 4060 Laptop GPU, the WebGPU pixel test translated the same textured image horizontally by −11, −6, 4, 7, and 12 pixels. Average absolute midpoint error fell from 24.85 to 0.15 on a 0–255 grayscale scale. The hard cut and appearing/disappearing title checks passed. The timing replay checks that each output tick advances the picture by 13–22 ms during uninterrupted 23.976 FPS playback on a 60 Hz clock.
+
+In five-second headless Chrome samples using the local 1080p23.976 fixture and the comparison divider, standalone generation presented 60.17 FPS with 56.7 ms median picture lag. Combined 4K DLSS and generation presented 59.13 FPS with 136 ms median lag. Both steady samples recorded zero presentation-order drops and zero fallbacks. A separate combined sample crossing the fixture loop averaged 43.31 FPS with one fallback and recovery.
+
+For native temporal DLSS plus NVENC, three 60-frame runs per build on the compressed camera-pan fixture at 1080p → 4K measured 12.60, 13.46, and 12.26 ms/frame before the motion-search change and 12.21, 12.35, and 12.13 after it. The final H.264 outputs had identical SHA-256 hashes. These timings exclude initialization and file I/O.
+
 ## Version 0.17.0 — DLSS Video Enhancer across websites
 
 Muted Chrome runs verified a plain HTML5 page, the same player in a cross-origin iframe on another loopback port, and the public YouTube anime clip. Each test detected a 1920×1080 SDR source without relying on a YouTube player on the two fixtures. Standalone WebGPU averaged **60.08**, **60.06**, and **59.87 FPS**, respectively, over five seconds with zero helper starts. Each test then activated the registered native 4K DLSS hardware stream and switched back to source-resolution WebGPU by turning DLSS off. The popup reported the embedded player’s status. Container fullscreen, seeking, pause/resume, and passthrough in native video-only fullscreen passed. The local high-FPS fixture bypassed interpolation. [YouTube clip](https://www.youtube.com/watch?v=sPyd8I220GI&t=60)

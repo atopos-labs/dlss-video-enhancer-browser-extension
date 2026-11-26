@@ -48,7 +48,10 @@ async function activeReport(type) {
   return report;
 }
 
+let refreshing = false;
 async function refresh() {
+  if (refreshing) return;
+  refreshing = true;
   try {
     const detailed = debug.open;
     const report = await activeReport(detailed ? "dlss-debug" : "dlss-status");
@@ -93,6 +96,8 @@ async function refresh() {
     latestSnapshot = undefined;
     copyDebug.disabled = true;
     debugReport.textContent = "No report available for this tab.";
+  } finally {
+    refreshing = false;
   }
 }
 debug.addEventListener("toggle", () => {

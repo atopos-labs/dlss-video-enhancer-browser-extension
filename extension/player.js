@@ -197,6 +197,7 @@ let generationError;
 let generationInterval;
 let nextGenerationTick;
 let generatedMedia;
+let generatedClock;
 let detailBoost = 0;
 let video;
 let key;
@@ -778,16 +779,24 @@ function presentInterpolationTick(now) {
   nextGenerationTick += (missed + 1) * generationPeriod;
 
   const previous = lastShown;
-  presentQueuedFrame(now);
+  // Put each source picture on the closest output slot. Otherwise a synthetic
+  // picture can land just before its near-identical endpoint on the next tick.
+  presentQueuedFrame(now, false, generationPeriod / 2);
   const next = presentationQueue[0];
   if (lastShown !== previous || !next?.result.decodedFrame || overlay.hidden || keepOriginal) return;
   const span = next.job.mediaTime - previous.media;
-  const media = video.currentTime - playoutDelay() / 1000;
-  if (span <= 0 || span * 1000 > generationInterval * 1.5 || media <= (generatedMedia ?? previous.media) ||
-      media >= next.job.mediaTime) return;
+  if (span <= 0 || span * 1000 > generationInterval * 1.5) return;
+  const clock = video.currentTime;
+  if (generatedMedia !== undefined && clock <= generatedClock) return;
+  const remaining = displayDeadline(next.job, now, clock) - now;
+  const slots = Math.round(remaining / generationPeriod);
+  if (slots < 1 || remaining > span * 1000 + generationPeriod / 2) return;
+  const from = generatedMedia ?? previous.media;
+  const media = from + (next.job.mediaTime - from) / (slots + 1);
   try {
     if (!generationRenderer.draw(next.result.decodedFrame, previous.id, next.job.id, (media - previous.media) / span)) return;
     generatedMedia = media;
+    generatedClock = clock;
     generatedCanvas.hidden = false;
     stats.generated++;
     recordOutputFrame(now, media);
@@ -802,7 +811,7 @@ function recordOutputFrame(now, media) {
   record(stats.outputLag, (video.currentTime - media) * 1000);
 }
 
-function presentQueuedFrame(now, urgent = false) {
+function presentQueuedFrame(now, urgent = false, lead = 0) {
   if (!video) return;
   const clock = video.currentTime;
   const oldest = clock - streamFrameAgeLimit() / 1000;
@@ -832,7 +841,7 @@ function presentQueuedFrame(now, urgent = false) {
     }
     if (now - lastShown.wall < presentationSlack) return;
   }
-  if (now < deadline && !urgent) return;
+  if (now + lead < deadline && !urgent) return;
   presentationQueue.shift();
   try {
     present(next.job, next.result, true);

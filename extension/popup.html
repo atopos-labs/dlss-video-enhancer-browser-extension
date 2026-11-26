@@ -1,40 +1,46 @@
 <!doctype html>
 <html lang="en">
-<meta charset="utf-8">
-<title>DLSS Video Enhancer</title>
-<style>
-  body { font: 14px system-ui, sans-serif; width: 245px; margin: 16px; }
-  label { display: flex; align-items: center; gap: 8px; font-weight: 600; }
-  label + label { margin-top: 10px; justify-content: space-between; }
-  p { color: GrayText; margin: 10px 0 0; }
-  #timing { font-size: 12px; line-height: 1.4; }
-  #debug { margin-top: 12px; border-top: 1px solid GrayText; padding-top: 8px; }
-  #debug summary { cursor: pointer; font-weight: 600; }
-  body:has(#debug[open]) { width: 365px; }
-  #debug-report { max-height: 235px; overflow: auto; font: 12px/1.5 Consolas, monospace; }
-  :root { color-scheme: light dark; }
-</style>
-<label><input type="checkbox" id="enable" disabled> Enable DLSS Super Resolution</label>
-<label>Output resolution <select id="output" disabled></select></label>
-<label><input type="checkbox" id="compare" disabled> Compare with original</label>
-<label title="Sharpens edges after DLSS">Detail boost <select id="detail" disabled>
-  <option value="0">Off</option>
-  <option value="1">Standard</option>
-  <option value="2">Strong</option>
-</select></label>
-<label><input type="checkbox" id="temporal" disabled> Temporal DLSS (experimental)</label>
-<label title="Works with DLSS on or off and adds a small playback buffer"><input type="checkbox" id="frame-generation" disabled> Frame generation (60 FPS)</label>
-<p id="status" role="status"></p>
-<p id="timing" hidden></p>
-<p id="generation-status" hidden></p>
-<p id="history" hidden></p>
-<details id="debug">
-  <summary>Debug stats</summary>
-  <pre id="debug-report" tabindex="0" aria-label="DLSS debug stats"></pre>
-  <button id="copy-debug" type="button" disabled>Copy stats as JSON</button>
-  <span id="copy-status" role="status"></span>
-</details>
-<script src="format.js"></script>
-<script src="debug.js"></script>
-<script type="module" src="popup.js"></script>
+<head>
+  <meta charset="utf-8">
+  <title>DLSS Video Enhancer</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <img src="icons/frame-48.png" srcset="icons/frame-128.png 2x" width="42" height="42" alt="">
+    <h1>DLSS Video Enhancer</h1>
+  </header>
+  <main>
+    <section aria-label="Playback modes" class="modes">
+      <label><span><strong>DLSS Super Resolution</strong><small>Upscale video with your RTX GPU</small></span>
+        <input type="checkbox" id="enable" disabled></label>
+      <label><span><strong>Frame generation</strong><small>Target 60 FPS on video below 30 FPS</small></span>
+        <input type="checkbox" id="frame-generation" disabled></label>
+    </section>
+    <section aria-labelledby="picture-heading">
+      <h2 id="picture-heading">Picture settings</h2>
+      <label>Output resolution <select id="output" disabled></select></label>
+      <label title="Sharpens edges after DLSS">Detail boost <select id="detail" disabled>
+        <option value="0">Off</option><option value="1">Standard</option><option value="2">Strong</option>
+      </select></label>
+      <label>Compare with original <input type="checkbox" id="compare" disabled></label>
+      <label><span>Temporal DLSS <em>(experimental)</em></span><input type="checkbox" id="temporal" disabled></label>
+    </section>
+    <div class="readout" aria-label="Playback status">
+      <p id="status" role="status">Checking playback…</p>
+      <p id="timing" hidden></p>
+      <p id="generation-status" hidden></p>
+      <p id="history" hidden></p>
+    </div>
+    <details id="debug">
+      <summary>Debug stats</summary>
+      <pre id="debug-report" tabindex="0" aria-label="DLSS debug stats"></pre>
+      <button id="copy-debug" type="button" disabled>Copy stats as JSON</button>
+      <span id="copy-status" role="status"></span>
+    </details>
+  </main>
+  <script src="format.js"></script>
+  <script src="debug.js"></script>
+  <script type="module" src="popup.js"></script>
+</body>
 </html>

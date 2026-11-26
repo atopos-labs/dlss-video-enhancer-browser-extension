@@ -322,6 +322,18 @@ try {
         difference += Math.abs(first[i] - second[i]);
         count++;
       }
+      // A camera pan should keep travelling in the same direction across tile boundaries.
+      let panError = 0, panSamples = 0;
+      for (const [index, shift] of [-11, -6, 4, 7, 12].entries()) {
+        const next = picture(shift);
+        renderer.remember(start, 100 + 2 * index);
+        const mid = generated(next, 100 + 2 * index, 101 + 2 * index, 0.5);
+        for (let y = 24; y < height - 24; y++) for (let x = 24; x < width - 24; x++) {
+          panError += Math.abs(mid[4 * (y * width + x)] - texture(x - shift / 2, y));
+          panSamples++;
+        }
+        next.close();
+      }
       const black = picture(0, 0), white = picture(0, 255);
       renderer.remember(black, 3);
       const cutBefore = generated(white, 3, 4, 0.33)[0], cutAfter = generated(white, 3, 4, 0.66)[0];
@@ -345,14 +357,14 @@ try {
       for (const frame of [start, finish, black, white, field, title]) frame.close();
       const adapter = renderer.device.adapterInfo;
       renderer.destroy();
-      return {warped:warped/count, blend:blend/count, difference:difference/count, cutBefore, cutAfter,
+      return {panError:panError/panSamples, warped:warped/count, blend:blend/count, difference:difference/count, cutBefore, cutAfter,
         titleError:titleError/titleCount, disappearanceError:disappearanceError/titleCount,
         adapter:{vendor:adapter?.vendor, architecture:adapter?.architecture, fallback:adapter?.isFallbackAdapter}};
     })().catch(error => ({error:error.message ?? String(error)}))`, isolated.id);
     console.log(JSON.stringify(result));
     if (result.error) throw Error(result.error);
     if (adapterWarning) throw Error(adapterWarning);
-    if (result.warped >= result.blend || result.difference < 5 || result.cutBefore > 5 || result.cutAfter < 250 ||
+    if (!(result.panError < 2) || result.warped >= result.blend || result.difference < 5 || result.cutBefore > 5 || result.cutAfter < 250 ||
         !(result.titleError < 4 && result.disappearanceError < 4)) {
       throw Error("Motion interpolation, cut handling, or overlay protection failed");
     }
@@ -401,9 +413,20 @@ try {
     }
     let expectedHelperStarts = 0;
     if (process.env.DLSS_TEST_GENERATION_UI === "1") {
+      if (local) {
+        await run("video.currentTime = 1", isolated.id);
+        await waitForState("Local fixture seek did not settle", "!video.seeking && lastShown && lastShown.media < 4");
+      }
       await setPopup(id, true, "2160p", true, false, 0, true);
       await waitForState("Combined DLSS and frame generation did not activate", `enabled && session?.ready &&
         lastShown?.interframe && stats.generated >= 10 && canvas.height === 2160`, 190);
+      await delay(1500);
+      await run("clearStats()", isolated.id);
+      await delay(5000);
+      const combined = await run("debugSnapshot()", isolated.id);
+      console.log(JSON.stringify({combined}));
+      if (combined.outputFps < 50 || !combined.generatedFrames || combined.presentationOrderDrops ||
+          !combined.processedVisible) throw Error("Combined 4K playback missed its pacing checks");
       expectedHelperStarts = await run("testHelperStarts", isolated.id);
       await setPopup(id, false, undefined, true, false, 0, true);
       await waitForState("Turning off DLSS did not switch to source frames", `!enabled && !session &&

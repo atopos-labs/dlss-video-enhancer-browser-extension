@@ -111,6 +111,19 @@ void EstimateMotion(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= (uint2(sourceWidth, sourceHeight) + 15) / 16)) return;
     int2 limit = int2(sourceWidth, sourceHeight) / 4 - 1;
     int2 center = min(int2(id.xy) * 4 + 2, limit);
+    float2 camera = CameraMotionInput[uint2(0, 0)];
+    float cameraCost = 0;
+    [unroll] for (int cy = -2; cy <= 2; cy += 2) {
+        [unroll] for (int cx = -2; cx <= 2; cx += 2) {
+            int2 pixel = clamp(center + int2(cx, cy), 0, limit);
+            cameraCost += abs(CurrentLuma[pixel] - SamplePrevious(pixel + camera));
+        }
+    }
+    // Local error is nonnegative, so it cannot beat the 12-point margin here.
+    if (cameraCost <= 12.0) {
+        BlockMotion[id.xy] = camera * 4.0;
+        return;
+    }
     int2 best = 0;
     float cost = MatchCost(center, best, limit);
     [loop] for (int y = -4; y <= 4; y += 2) {
@@ -132,14 +145,12 @@ void EstimateMotion(uint3 id : SV_DispatchThreadID) {
         Refine(MatchCost(center, best - int2(1, 0), limit), cost, MatchCost(center, best + int2(1, 0), limit)),
         Refine(MatchCost(center, best - int2(0, 1), limit), cost, MatchCost(center, best + int2(0, 1), limit)));
     float2 local = best + fine;
-    float2 camera = CameraMotionInput[uint2(0, 0)];
-    float localCost = 0, cameraCost = 0;
+    float localCost = 0;
     [unroll] for (int py = -2; py <= 2; py += 2) {
         [unroll] for (int px = -2; px <= 2; px += 2) {
             int2 pixel = clamp(center + int2(px, py), 0, limit);
             float value = CurrentLuma[pixel];
             localCost += abs(value - SamplePrevious(pixel + local));
-            cameraCost += abs(value - SamplePrevious(pixel + camera));
         }
     }
     // Keep a separate subject vector when it actually aligns the block better.

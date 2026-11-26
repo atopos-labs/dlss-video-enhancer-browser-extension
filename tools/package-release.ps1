@@ -18,7 +18,9 @@ $chrome = Join-Path $directory.FullName "$name-chrome.zip"
 
 git -C $root archive --format=zip "--output=$source" "--prefix=$name/" $commit
 if ($LASTEXITCODE -ne 0) { throw 'Could not package the source archive.' }
-git -C $root archive --format=zip "--output=$chrome" $commit -- extension
+$commitTime = git -C $root show -s --format=%cI $commit
+if ($LASTEXITCODE -ne 0) { throw 'Could not read release timestamp.' }
+git -C $root archive --format=zip "--mtime=$commitTime" "--output=$chrome" "${commit}:extension"
 if ($LASTEXITCODE -ne 0) { throw 'Could not package the Chrome archive.' }
 
 Get-FileHash -Algorithm SHA256 -LiteralPath $chrome, $source | ForEach-Object {

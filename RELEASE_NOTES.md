@@ -1,25 +1,16 @@
-# DLSS Video Enhancer 0.17.0
+# DLSS Video Enhancer 0.17.1
 
-DLSS Video Enhancer brings NVIDIA DLSS Super Resolution and optional WebGPU frame generation to eligible Chrome HTML5 players across websites, including embedded video. The extension now appears as **DLSS Video Enhancer** in Chrome.
+Frame generation now estimates camera movement before matching individual regions. This reduces visible shaking during pans. The player spaces generated frames more evenly between source pictures, and the optional temporal DLSS mode skips motion searches when a block already matches the camera movement.
 
-## Highlights
+The Chrome popup groups upscaling and frame generation above picture settings. It supports light and dark themes, keyboard controls, and high-contrast mode. The toolbar and extension manager use the new frame icon.
 
-- **Across websites.** The extension detects visible video, prioritizes fullscreen and playing video, and reports embedded-player status in the popup. The player keeps control of audio, seeking, and its controls.
-- **Two independent switches.** Turn on WebGPU frame generation by itself to target 60 FPS on SDR video below 30 FPS at the source resolution. Enable DLSS for resolution upscaling on an RTX GPU. Both can run together when the hardware video stream is available.
-- **Local transport.** The extension worker authorizes each native bridge connection with a one-time ticket. The helper stays on authenticated loopback.
+## Install or update
 
-## Choose an archive
+- **Chrome ZIP** (`DLSS-Video-Enhancer-0.17.1-chrome.zip`). Extract it and select the extracted folder using **Load unpacked** in Chrome developer mode. Standalone frame generation requires hardware WebGPU and SDR video below 30 FPS.
+- **Source ZIP** (`DLSS-Video-Enhancer-0.17.1-source.zip`). Load its `extension` subfolder. For RTX upscaling, follow the Windows helper build and registration steps in the [README](README.md#build-and-register-the-windows-helper-for-dlss).
+- **Existing installations**. Update the files in the same unpacked extension folder, reload the extension, and refresh open video tabs. Rebuild the registered helper to pick up the temporal DLSS optimization.
+- **Checksums**. Compare the ZIP's SHA-256 hash with its entry in `SHA256SUMS.txt`.
 
-| Asset | Use it for |
-|---|---|
-| `DLSS-Video-Enhancer-0.17.0-chrome.zip` | Load the unpacked extension in Chrome and try standalone frame generation |
-| `DLSS-Video-Enhancer-0.17.0-source.zip` | Load the extension and build the Windows RTX helper from source |
-| `SHA256SUMS.txt` | Verify the two ZIPs |
+## Playback measurements
 
-Extract the archive and load the `extension` folder in `chrome://extensions`. For DLSS, follow the Windows helper instructions in `README.md` in the source ZIP. Existing users can update their unpacked folder in place, reload it in Chrome, and refresh open video pages. The current helper registration applies when the extension ID and helper path stay the same.
-
-## Verified on RTX 4060 Laptop GPU
-
-Native 4K DLSS and standalone WebGPU passed on a plain HTML5 page, a cross-origin embed, and YouTube. Standalone frame generation displayed **59.87–60.08 FPS** from 1080p23.976 in five-second muted samples with zero native helper starts. Container fullscreen, seeking, pause and resume, and switching from combined DLSS to standalone generation passed. The release build also initialized NVIDIA NGX and produced three 3840×2160 frames from 1080p input. See `VERIFICATION.md` in the source ZIP for the playback measurements.
-
-Protected content, HDR, and videos Chrome blocks from frame access continue to play normally. Video-only fullscreen and Picture-in-Picture show the original. DLSS processes one video at a time and needs a supported SDR source tier.
+On an RTX 4060 Laptop GPU with a local 1080p23.976 source, five-second steady samples averaged 60.17 FPS with standalone generation and 59.13 FPS with combined 4K DLSS and generation. A combined sample spanning the clip's loop averaged 43.31 FPS with one fallback and recovery. [Test conditions and results](VERIFICATION.md#camera-pans-and-frame-pacing)
