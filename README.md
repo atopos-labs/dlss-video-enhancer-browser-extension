@@ -19,7 +19,7 @@ Upscale eligible Chrome videos with **NVIDIA DLSS Super Resolution** or **AMD FS
 2. In Chrome, open `chrome://extensions`, turn on **Developer mode**, and select **Load unpacked**. Choose the folder containing `manifest.json`. This is the extracted Chrome ZIP folder, or the `extension` subfolder in the source archive or checkout.
 3. Pin **DLSS Video Enhancer** if you want quick access. Refresh any video pages you already have open. Allow site access for the pages you want to process. For local files, turn on **Allow access to file URLs** on the extension’s details page. [Chrome’s unpacked extension guide](https://developer.chrome.com/docs/extensions/get-started/tutorial/hello-world#load-unpacked)
 
-For browser-only upscaling, select **AMD FSR 1** under **Picture settings**, enable **Video upscaling**, and choose an output above the source resolution. Enable **Frame generation** to interpolate eligible clips below 30 FPS. The in-player badge and popup show the active mode.
+For browser-only upscaling, choose **AMD FSR 1** in the **Upscaler** menu below **Video upscaling**, enable **Video upscaling**, and choose an output above the source resolution. Enable **Frame generation** to interpolate eligible clips below 30 FPS. The in-player badge and popup show the active mode.
 
 ### Build and register the Windows helper for DLSS
 
@@ -95,7 +95,7 @@ The native build pins NVIDIA DLSS SDK **310.9.16**, cpp-httplib, LZ4, and the NV
 To regenerate the two release ZIPs and SHA-256 checksums from the tagged source, run:
 
 ```powershell
-.\tools\package-release.ps1 -Ref v0.18.0
+.\tools\package-release.ps1 -Ref v0.18.1
 ```
 
-The assets are written to `build/release/v0.18.0/`. [GitHub release instructions](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository)
+The assets are written to `build/release/v0.18.1/`. [GitHub release instructions](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository)
