@@ -336,6 +336,7 @@ try {
         return output.getImageData(0, 0, width, height).data;
       }
       const start = picture(0), finish = picture(9);
+      renderer.reset();
       renderer.remember(start, 1);
       const first = generated(finish, 1, 2, 1 / 3), second = generated(finish, 1, 2, 2 / 3);
       let warped = 0, blend = 0, difference = 0, count = 0;
@@ -350,6 +351,7 @@ try {
       let panError = 0, panSamples = 0;
       for (const [index, shift] of [-11, -6, 4, 7, 12].entries()) {
         const next = picture(shift);
+        renderer.reset();
         renderer.remember(start, 100 + 2 * index);
         const mid = generated(next, 100 + 2 * index, 101 + 2 * index, 0.5);
         for (let y = 24; y < height - 24; y++) for (let x = 24; x < width - 24; x++) {
@@ -359,6 +361,7 @@ try {
         next.close();
       }
       const black = picture(0, 0), white = picture(0, 255);
+      renderer.reset();
       renderer.remember(black, 3);
       const cutBefore = generated(white, 3, 4, 0.33)[0], cutAfter = generated(white, 3, 4, 0.66)[0];
       const field = picture(0, 230);
@@ -367,8 +370,10 @@ try {
       output.fillText("ON SCREEN", 25, 84);
       const titlePixels = output.getImageData(0, 0, width, height).data;
       const title = new VideoFrame(sample, {timestamp:0});
+      renderer.reset();
       renderer.remember(field, 5);
       const titleDraw = generated(title, 5, 6, 0.6);
+      renderer.reset();
       renderer.remember(title, 7);
       const titleGone = generated(field, 7, 8, 0.6);
       let titleError = 0, disappearanceError = 0, titleCount = 0;
@@ -456,6 +461,7 @@ try {
         const start = picture(texture, 0, 0);
         const finish = picture(texture, sx, sy);
         const truth = midpoint(texture, sx, sy);
+        renderer.reset();
         renderer.remember(start, id);
         const mid = generated(finish, id, id + 1, 0.5);
         let error = 0;

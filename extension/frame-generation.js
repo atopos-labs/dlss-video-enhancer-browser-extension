@@ -124,6 +124,40 @@ fn search(origin: texture_2d<f32>, destination: texture_2d<f32>, p: vec2i, pan: 
   return vec4f(search(previous, next, p, pan), search(next, previous, p, -pan));
 }`;
 
+const interpolationFilter = `
+@group(0) @binding(0) var motion: texture_2d<f32>;
+@group(0) @binding(1) var history: texture_2d<f32>;
+@group(0) @binding(2) var<uniform> params: vec4f;
+@group(0) @binding(3) var cutMask: texture_2d<f32>;
+@fragment fn fragment(in: VertexOutput) -> @location(0) vec4f {
+  let size = vec2i(textureDimensions(motion));
+  let p = clamp(vec2i(in.uv * vec2f(size)), vec2i(0), size - 1);
+  let center = textureLoad(motion, p, 0);
+  var best = center;
+  var bestScore = 1e9;
+  // Replace a tile vector only when it disagrees with its local majority.
+  // Component-wise medians blur real motion boundaries; a medoid keeps vectors intact.
+  for (var y = -1; y <= 1; y++) {
+    for (var x = -1; x <= 1; x++) {
+      let candidate = textureLoad(motion, clamp(p + vec2i(x, y), vec2i(0), size - 1), 0);
+      var score = 0.0;
+      for (var j = -1; j <= 1; j++) {
+        for (var i = -1; i <= 1; i++) {
+          let other = textureLoad(motion, clamp(p + vec2i(i, j), vec2i(0), size - 1), 0);
+          score += length(candidate.xy - other.xy) + length(candidate.zw - other.zw);
+        }
+      }
+      if (score < bestScore) { bestScore = score; best = candidate; }
+    }
+  }
+  let deviation = length(center.xy - best.xy) + length(center.zw - best.zw);
+  let filtered = mix(center, best, smoothstep(1.5, 3.0, deviation));
+  // Blend with the previous pair so a one-pair estimate wobble cannot flicker.
+  // Reset the history on a cut, where the two pairs describe unrelated scenes.
+  let weight = params.x * (1.0 - textureLoad(cutMask, vec2i(0), 0).r);
+  return mix(filtered, textureLoad(history, p, 0), weight);
+}`;
+
 const interpolationCut = `
 @group(0) @binding(0) var previous: texture_2d<f32>;
 @group(0) @binding(1) var next: texture_2d<f32>;
@@ -207,7 +241,7 @@ fn endpoint(uv: vec2f, alpha: f32) -> vec4f {
   let b = textureSampleBaseClampToEdge(next, linearSampler, uv - backward * (1.0 - alpha));
   // Avoid averaging strongly different colors at occlusion boundaries.
   let mismatch = length(a.rgb - b.rgb);
-  let weight = mix(alpha, step(0.5, alpha), smoothstep(0.13, 0.38, mismatch));
+  let weight = mix(alpha, smoothstep(0.35, 0.65, alpha), smoothstep(0.13, 0.38, mismatch));
   if (hold < 0.02) { return mix(a, b, weight); }
   return mix(mix(a, b, weight), endpoint(uv, alpha), hold);
 }`;
@@ -221,8 +255,8 @@ class FrameInterpolator {
     try {
       const format = navigator.gpu.getPreferredCanvasFormat();
       const shaders = [interpolationLuma, interpolationMotion, interpolationCut, interpolationDisocclusion, interpolationDraw,
-        interpolationPanCosts, interpolationPan];
-      const targetFormats = ["r8unorm", "rgba16float", "rgba8unorm", "r8unorm", format, "r16float", "rgba16float"];
+        interpolationPanCosts, interpolationPan, interpolationFilter];
+      const targetFormats = ["r8unorm", "rgba16float", "rgba8unorm", "r8unorm", format, "r16float", "rgba16float", "rgba16float"];
       const pipelines = await Promise.all(shaders.map(async (source, index) => {
         const module = device.createShaderModule({ code: interpolationVertex + "\n" + source });
         const compilation = await module.getCompilationInfo();
@@ -250,16 +284,24 @@ class FrameInterpolator {
     this.device = device;
     this.pipelines = pipelines;
     this.sampler = device.createSampler({ minFilter:"linear", magFilter:"linear" });
-    const texture = (size, format) => device.createTexture({ size, format,
-      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+    const texture = (size, format, usage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING) =>
+      device.createTexture({ size, format, usage });
     this.luma = [texture([512,288], "r8unorm"), texture([512,288], "r8unorm")];
     this.panCosts = texture([61,61], "r16float");
     this.camera = texture([1,1], "rgba16float");
     this.motion = texture([64,36], "rgba16float");
+    this.filteredMotion = texture([64,36], "rgba16float",
+      GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC);
+    this.motionHistory = texture([64,36], "rgba16float",
+      GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST);
     this.cut = texture([1,1], "rgba8unorm");
     this.disocclusion = texture([64,36], "r8unorm");
     this.uniforms = device.createBuffer({size:16, usage:GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
     this.weights = new Float32Array(4);
+    this.filterUniforms = device.createBuffer({size:16, usage:GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
+    this.filterWeights = new Float32Array(4);
+    this.clearMotion = new Uint16Array(64 * 36 * 4);
+    this.historyValid = false;
   }
 
   remember(frame, id) {
@@ -295,14 +337,21 @@ class FrameInterpolator {
       this.renderPass(encoder, this.pipelines[5], this.panCosts, luma);
       this.renderPass(encoder, this.pipelines[6], this.camera, [this.panCosts.createView()]);
       this.renderPass(encoder, this.pipelines[1], this.motion, [...luma, this.camera.createView()]);
+      // Cut detection uses the raw field so the median cannot hide a scene change.
       this.renderPass(encoder, this.pipelines[2], this.cut, [...luma, this.motion.createView()]);
-      this.renderPass(encoder, this.pipelines[3], this.disocclusion, [...luma, this.motion.createView()]);
+      this.filterWeights[0] = this.historyValid ? 0.35 : 0;
+      device.queue.writeBuffer(this.filterUniforms, 0, this.filterWeights);
+      this.renderPass(encoder, this.pipelines[7], this.filteredMotion,
+        [this.motion.createView(), this.motionHistory.createView(), {buffer:this.filterUniforms}, this.cut.createView()]);
+      encoder.copyTextureToTexture({texture:this.filteredMotion}, {texture:this.motionHistory}, [64,36]);
+      this.historyValid = true;
+      this.renderPass(encoder, this.pipelines[3], this.disocclusion, [...luma, this.filteredMotion.createView()]);
       this.nextId = nextId;
     }
     this.weights[0] = alpha;
     device.queue.writeBuffer(this.uniforms, 0, this.weights);
     this.renderPass(encoder, this.pipelines[4], this.context.getCurrentTexture(), [this.sampler, previousTexture,
-      nextTexture, this.motion.createView(), this.cut.createView(), {buffer:this.uniforms}, this.disocclusion.createView()]);
+      nextTexture, this.filteredMotion.createView(), this.cut.createView(), {buffer:this.uniforms}, this.disocclusion.createView()]);
     device.queue.submit([encoder.finish()]);
     return true;
   }
@@ -311,6 +360,9 @@ class FrameInterpolator {
     this.previous?.close();
     this.previous = undefined;
     this.nextId = undefined;
+    this.historyValid = false;
+    this.device.queue.writeTexture({texture: this.motionHistory}, this.clearMotion,
+      {bytesPerRow: 64 * 8, rowsPerImage: 36}, [64, 36]);
   }
 
   destroy() {
