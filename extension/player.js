@@ -202,6 +202,9 @@ let generationEnabled = false;
 let generationRenderer;
 let generationInit;
 let generationError;
+let generationRetryAt = 0;
+let generationRetryDelay = 2000;
+let generationFailures = 0;
 let generationInterval;
 let nextGenerationTick;
 let generatedMedia;
@@ -352,6 +355,7 @@ function restore() {
   if (!overlay.hidden) updateBadge(false);
   overlay.hidden = true;
   finishRecoveryHold();
+  drainPresentationQueue();
   recoveryReadyAt = undefined;
   lastShown = undefined;
   resetInterpolation();
@@ -689,6 +693,16 @@ function clearPresentationQueue() {
   streamDelay = initialStreamDelay;
 }
 
+// Drop queued pictures without discarding the learned playout delay.
+// restore() runs on fallbacks that keep the session alive; holding up to eight
+// decoded 4K frames there costs memory and feeds the next recovery stale work.
+function drainPresentationQueue() {
+  cancelAnimationFrame(presentationTick);
+  presentationTick = undefined;
+  filmDeadline = undefined;
+  for (const { job, result } of presentationQueue.splice(0)) closeFrame(job, result);
+}
+
 function film4k() {
   return enabled && !fsrEnabled() && output === "2160p" && slowSource === true;
 }
@@ -734,21 +748,36 @@ function interpolationFailed(error) {
     restore();
     clearPresentationQueue();
   }
+  generationInit = undefined;
   generationRenderer?.destroy();
   generationRenderer = undefined;
   generationError = error || "GPU initialization failed";
+  generationFailures++;
+  // Device loss and uncaptured errors can be transient. Retry with backoff,
+  // but stop after a few attempts so a shader error cannot spin forever.
+  if (generationFailures < 5) {
+    generationRetryAt = performance.now() + generationRetryDelay;
+    generationRetryDelay = Math.min(30000, generationRetryDelay * 2);
+  } else {
+    generationRetryAt = Infinity;
+  }
 }
 
 function prepareInterpolation() {
-  if (generationInit || generationError) return;
+  if (generationInit || (generationError && performance.now() < generationRetryAt)) return;
+  if (generationError) generationError = undefined;
   const request = FrameInterpolator.create(generatedCanvas, error => {
     if (generationInit === request) interpolationFailed(error);
   });
   generationInit = request;
   request.then(renderer => {
-    if (generationInit !== request || generationError) renderer.destroy();
+    if (generationInit !== request) renderer.destroy();
     else {
       generationRenderer = renderer;
+      generationError = undefined;
+      generationRetryAt = 0;
+      generationRetryDelay = 2000;
+      generationFailures = 0;
       generatedCanvas.width = canvas.width;
       generatedCanvas.height = canvas.height;
     }
@@ -963,6 +992,9 @@ function present(job, { pixels, compressed = false, decodedFrame, surface, nativ
     finishRecoveryHold();
     keepOriginal = false;
     stats.recoveries++;
+    // A completed handoff earns a fast retry after the next transient failure.
+    recoveryDelay = initialRecoveryDelay;
+    recoveryAfter = 0;
     updateBadge(true);
   } else if (overlay.hidden) {
     overlay.hidden = false;
@@ -1435,11 +1467,19 @@ function attach(next, nextKey) {
     return;
   }
   const player = video.closest("#movie_player");
+  const parent = video.parentElement;
+  if (!parent) {
+    video = undefined;
+    unregisterVideoFrame();
+    stopSession();
+    status = "Waiting for a visible video.";
+    return;
+  }
   overlay.classList.toggle("dlss-generic", !player);
   debugHud.classList.toggle("dlss-generic-hud", !player);
   if (player) debugHud.removeAttribute("style");
-  video.parentElement.append(overlay);
-  (player ?? video.parentElement).append(debugHud);
+  parent.append(overlay);
+  (player ?? parent).append(debugHud);
   for (const event of mediaEvents) video.addEventListener(event, reset);
   callback = video.requestVideoFrameCallback(frame);
 }
@@ -1612,6 +1652,9 @@ function releaseInterpolation() {
   generationRenderer?.destroy();
   generationRenderer = undefined;
   generationError = undefined;
+  generationRetryAt = 0;
+  generationRetryDelay = 2000;
+  generationFailures = 0;
 }
 
 function setFrameGeneration(value) {

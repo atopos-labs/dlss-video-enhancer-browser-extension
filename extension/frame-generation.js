@@ -12,12 +12,18 @@ const interpolationLuma = `
 @group(0) @binding(0) var linearSampler: sampler;
 @group(0) @binding(1) var picture: texture_external;
 @fragment fn fragment(in: VertexOutput) -> @location(0) vec4f {
-  let offset = vec2f(0.001, 0.002);
-  let color = (textureSampleBaseClampToEdge(picture, linearSampler, in.uv - offset) +
-    textureSampleBaseClampToEdge(picture, linearSampler, in.uv + offset) +
-    textureSampleBaseClampToEdge(picture, linearSampler, in.uv + offset * vec2f(-1, 1)) +
-    textureSampleBaseClampToEdge(picture, linearSampler, in.uv + offset * vec2f(1, -1))) * 0.25;
-  return vec4f(dot(color.rgb, vec3f(0.2126, 0.7152, 0.0722)), 0, 0, 1);
+  // Area-filter the source into the 512x288 flow image. Four taps near one
+  // point aliased fine 4K detail, which made the motion search unreliable.
+  let texel = vec2f(1.0 / 512.0, 1.0 / 288.0);
+  var color = vec3f(0.0);
+  for (var y = 0; y < 4; y++) {
+    for (var x = 0; x < 4; x++) {
+      let offset = (vec2f(f32(x) + 0.5, f32(y) + 0.5) * 0.25 - vec2f(0.5)) * texel;
+      color += textureSampleBaseClampToEdge(picture, linearSampler, in.uv + offset).rgb;
+    }
+  }
+  color *= 0.0625;
+  return vec4f(dot(color, vec3f(0.2126, 0.7152, 0.0722)), 0, 0, 1);
 }`;
 
 // Score whole-picture translations once per pair. Local tile searches alone
@@ -26,7 +32,7 @@ const interpolationPanCosts = `
 @group(0) @binding(0) var previous: texture_2d<f32>;
 @group(0) @binding(1) var next: texture_2d<f32>;
 @fragment fn fragment(in: VertexOutput) -> @location(0) vec4f {
-  let delta = vec2i(in.position.xy) - vec2i(15);
+  let delta = vec2i(in.position.xy) - vec2i(30);
   let size = vec2i(textureDimensions(previous));
   var cost = 0.0;
   for (var y = 0; y < 6; y++) {
@@ -41,15 +47,15 @@ const interpolationPanCosts = `
 const interpolationPan = `
 @group(0) @binding(0) var costs: texture_2d<f32>;
 @fragment fn fragment() -> @location(0) vec4f {
-  var winner = vec2i(15);
+  var winner = vec2i(30);
   var best = textureLoad(costs, winner, 0).r;
-  for (var y = 0; y < 31; y++) {
-    for (var x = 0; x < 31; x++) {
+  for (var y = 0; y < 61; y++) {
+    for (var x = 0; x < 61; x++) {
       let cost = textureLoad(costs, vec2i(x,y), 0).r;
       if (cost < best) { best = cost; winner = vec2i(x,y); }
     }
   }
-  return vec4f(vec2f(winner - 15), 0, 1);
+  return vec4f(vec2f(winner - 30), 0, 1);
 }`;
 
 const interpolationMotion = `
@@ -63,14 +69,33 @@ fn luma(image: texture_2d<f32>, p: vec2i) -> f32 {
 
 fn matchCost(origin: texture_2d<f32>, destination: texture_2d<f32>, p: vec2i, delta: vec2i) -> f32 {
   var error = 0.0;
-  for (var y = -3; y <= 3; y += 3) {
-    for (var x = -3; x <= 3; x += 3) {
+  // A 5x5 block at one-texel spacing resolves detail near the flow image's
+  // Nyquist limit; the old 3x3 grid at three-texel spacing aliased fine pans.
+  for (var y = -2; y <= 2; y++) {
+    for (var x = -2; x <= 2; x++) {
       let point = p + vec2i(x, y);
       error += abs(luma(origin, point) - luma(destination, point + delta));
     }
   }
   // Prefer small vectors in flat or ambiguous areas.
-  return error / 9.0 + 0.0015 * length(vec2f(delta));
+  return error / 25.0 + 0.0015 * length(vec2f(delta));
+}
+
+fn refine(origin: texture_2d<f32>, destination: texture_2d<f32>, p: vec2i, base: vec2i, baseCost: f32) -> vec2f {
+  let left = matchCost(origin, destination, p, base - vec2i(1, 0));
+  let right = matchCost(origin, destination, p, base + vec2i(1, 0));
+  let up = matchCost(origin, destination, p, base - vec2i(0, 1));
+  let down = matchCost(origin, destination, p, base + vec2i(0, 1));
+  let curvatureX = left + right - 2.0 * baseCost;
+  let curvatureY = up + down - 2.0 * baseCost;
+  var offset = vec2f(0.0);
+  if (curvatureX > 0.0001) {
+    offset.x = clamp((left - right) / (2.0 * curvatureX), -0.5, 0.5);
+  }
+  if (curvatureY > 0.0001) {
+    offset.y = clamp((up - down) / (2.0 * curvatureY), -0.5, 0.5);
+  }
+  return vec2f(base) + offset;
 }
 
 fn search(origin: texture_2d<f32>, destination: texture_2d<f32>, p: vec2i, pan: vec2i) -> vec2f {
@@ -90,7 +115,7 @@ fn search(origin: texture_2d<f32>, destination: texture_2d<f32>, p: vec2i, pan: 
       }
     }
   }
-  return vec2f(winner) / vec2f(textureDimensions(origin));
+  return refine(origin, destination, p, winner, score) / vec2f(textureDimensions(origin));
 }
 
 @fragment fn fragment(in: VertexOutput) -> @location(0) vec4f {
@@ -227,12 +252,12 @@ class FrameInterpolator {
     this.sampler = device.createSampler({ minFilter:"linear", magFilter:"linear" });
     const texture = (size, format) => device.createTexture({ size, format,
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
-    this.luma = [texture([256,144], "r8unorm"), texture([256,144], "r8unorm")];
-    this.panCosts = texture([31,31], "r16float");
+    this.luma = [texture([512,288], "r8unorm"), texture([512,288], "r8unorm")];
+    this.panCosts = texture([61,61], "r16float");
     this.camera = texture([1,1], "rgba16float");
-    this.motion = texture([32,18], "rgba16float");
+    this.motion = texture([64,36], "rgba16float");
     this.cut = texture([1,1], "rgba8unorm");
-    this.disocclusion = texture([32,18], "r8unorm");
+    this.disocclusion = texture([64,36], "r8unorm");
     this.uniforms = device.createBuffer({size:16, usage:GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
     this.weights = new Float32Array(4);
   }

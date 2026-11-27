@@ -24,7 +24,9 @@ const context = vm.createContext({
   },
   performance: { now: () => 0 },
   setTimeout(callback, delay) { return { callback, delay }; },
-  clearTimeout(timer) { if (timer) timer.cancelled = true; }
+  clearTimeout(timer) { if (timer) timer.cancelled = true; },
+  requestAnimationFrame() { return 1; },
+  cancelAnimationFrame() {}
 });
 for (const filename of ["format.js", "stream-decoder.js", "player.js"]) {
   const file = new URL("../extension/" + filename, import.meta.url);
@@ -167,6 +169,19 @@ const gapRecovery = vm.runInContext(`(() => {
 })()`, context);
 assert.deepEqual(Array.from(gapRecovery), [true, true, 5, 0, 0, true]);
 
+const ownership = vm.runInContext(`(() => {
+  let closed = 0;
+  presentationQueue.push({job:{id:1}, result:{decodedFrame:{close(){closed++;}}}});
+  presentationQueue.push({job:{id:2}, result:{decodedFrame:{close(){closed++;}}}});
+  streamDelay = 99;
+  overlay.hidden = true;
+  generationRenderer = undefined;
+  restore();
+  return {closed, drained:presentationQueue.length, delay:streamDelay, hidden:overlay.hidden};
+})()`, context);
+assert.deepEqual({...ownership}, {closed:2, drained:0, delay:99, hidden:true},
+  "restore() must release queued pictures without discarding the learned delay");
+
 const generationCadence = vm.runInContext(`(() => {
   video = {requestVideoFrameCallback() {}};
   session = undefined;
@@ -183,35 +198,61 @@ const generationCadence = vm.runInContext(`(() => {
 })()`, context);
 assert.deepEqual(Array.from(generationCadence), [true, true, false, false]);
 // Measure picture-time advances, since an FPS counter also counts near-duplicates.
-const advances = vm.runInContext(`(() => {
+// The old assertion accepted any step from 13 to 22 ms, which hid the 2:3
+// pulldown pattern. Record the steps, pair IDs, alpha and repeats instead.
+const cadence = vm.runInContext(`(() => {
   enabled = false;
   keepOriginal = false;
   overlay.hidden = false;
   generationInterval = 1000 * 1001 / 24000;
-  generationRenderer = {draw: () => true};
   generatedMedia = nextGenerationTick = undefined;
   lastShown = {id:0, media:0, wall:0};
   presentationQueue.length = 0;
+  const draws = [];
+  generationRenderer = {draw: (next, previousId, nextId, alpha) => {
+    draws.push({previousId, nextId, alpha});
+    return true;
+  }};
   for (let id = 1; id <= 72; id++) {
     presentationQueue.push({job:{id, mediaTime:id * generationInterval / 1000},
       result:{decodedFrame:{close() {}}}});
   }
+  const presentations = [];
+  let clock = 0;
   present = job => {
-    lastShown = {id:job.id, media:job.mediaTime, wall:performance.now()};
+    lastShown = {id:job.id, media:job.mediaTime, wall:clock};
     generatedMedia = undefined;
+    presentations.push({id:job.id, media:job.mediaTime, wall:clock});
   };
-  const steps = [];
+  const samples = [];
   let previous = 0;
   for (let tick = 1; tick <= 175; tick++) {
     const now = tick * generationPeriod;
+    clock = now;
     video.currentTime = (now + playoutDelay() + 4) / 1000;
+    const before = {draws:draws.length, presentations:presentations.length};
     presentInterpolationTick(now);
     const media = generatedMedia ?? lastShown.media;
-    steps.push((media - previous) * 1000);
+    const draw = draws.length > before.draws ? draws.at(-1) : undefined;
+    samples.push({tick, wall:now, media, step:(media - previous) * 1000,
+      draw:draw ? {previousId:draw.previousId, nextId:draw.nextId, alpha:draw.alpha} : undefined,
+      presented:presentations.length > before.presentations});
     previous = media;
   }
-  return steps;
+  const steps = samples.map(sample => sample.step);
+  return {samples, steps, min:Math.min(...steps), max:Math.max(...steps),
+    ratio:Math.max(...steps) / Math.min(...steps),
+    repeats:steps.filter(step => step <= 0.01).length,
+    negative:steps.filter(step => step < 0).length,
+    draws:draws.length, presentations:presentations.length};
 })()`, context);
-assert.ok(Math.min(...advances) > 13 && Math.max(...advances) < 22,
-  "23.976 FPS pan should advance evenly across each pair's two or three display slots");
-console.log(JSON.stringify({ordinary: result, bursts: burstResult}, null, 2));
+assert.equal(cadence.repeats, 0, "Generated output repeated a picture: " + JSON.stringify(cadence));
+assert.equal(cadence.negative, 0, "Generated output went backwards: " + JSON.stringify(cadence));
+// 23.976 -> 60 with only the two bracketing endpoints advances by a whole
+// interval over two or three refreshes, so 20.85 / 13.90 ms is the expected
+// 1.5 ratio. A future three-endpoint clock should bring this closer to 1.0.
+assert.ok(cadence.ratio <= 1.6, "23.976 -> 60 cadence exceeded the known 2:3 pulldown ratio: " +
+  JSON.stringify({min:cadence.min, max:cadence.max, ratio:cadence.ratio}));
+const {steps: cadenceSteps, samples: cadenceSamples, ...cadenceSummary} = cadence;
+console.log(JSON.stringify({ordinary: result, bursts: burstResult,
+  cadence: {...cadenceSummary, samples: cadenceSamples.slice(0, 8)}}, null, 2));

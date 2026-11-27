@@ -10,11 +10,28 @@ On the RTX 4060 Laptop GPU, a five-second muted 1080p23.976 fixture produced 120
 
 ## Camera pans and frame pacing
 
-On the RTX 4060 Laptop GPU, the WebGPU pixel test translated the same textured image horizontally by −11, −6, 4, 7, and 12 pixels. Average absolute midpoint error fell from 24.85 to 0.15 on a 0–255 grayscale scale. The hard cut and appearing/disappearing title checks passed. The timing replay checks that each output tick advances the picture by 13–22 ms during uninterrupted 23.976 FPS playback on a 60 Hz clock.
+On the RTX 4060 Laptop GPU, the WebGPU pixel test translated the same textured image horizontally by −11, −6, 4, 7, and 12 pixels. Average absolute midpoint error fell from 24.85 to 0.15 on a 0–255 grayscale scale. That fixture renders at 256×144, so it does not exercise the flow image at output resolution; see the 4K pan regression below. The hard cut and appearing/disappearing title checks passed. The timing replay checks that each output tick advances the picture by 13–22 ms during uninterrupted 23.976 FPS playback on a 60 Hz clock.
 
 In five-second headless Chrome samples using the local 1080p23.976 fixture and the comparison divider, standalone generation presented 60.17 FPS with 56.7 ms median picture lag. Combined 4K DLSS and generation presented 59.13 FPS with 136 ms median lag. Both steady samples recorded zero presentation-order drops and zero fallbacks. A separate combined sample crossing the fixture loop averaged 43.31 FPS with one fallback and recovery.
 
 For native temporal DLSS plus NVENC, three 60-frame runs per build on the compressed camera-pan fixture at 1080p → 4K measured 12.60, 13.46, and 12.26 ms/frame before the motion-search change and 12.21, 12.35, and 12.13 after it. The final H.264 outputs had identical SHA-256 hashes. These timings exclude initialization and file I/O.
+
+## Flow resolution and the 4K pan regression
+
+The WebGPU frame generator originally estimated motion on a fixed 256×144 luma image with a 32×18 field and an integer search. At 3840×2160, one flow unit was **15 output pixels** and one motion sample was **120 pixels** apart.
+
+`node tools/chrome-test.mjs 'http://127.0.0.1:18765/tools/local.html' generation-proof-4k` renders 3840×2160 endpoints from a texture with three incommensurate periods plus a large diagonal edge, shifts them from −11 to 12 pixels horizontally and diagonally, and compares the midpoint against a bilinear reference. `scale` is the texture period divided by 6.25. `matched` uses a 135-pixel shift, a 9-texel displacement on the old grid. Errors are mean absolute difference on a 0–255 scale.
+
+| Flow image / field | Realistic (period ≈ 100 px) | Matched 135 px | Stress (period ≈ 25 px) |
+|---|---|---:|---:|
+| 256×144 / 32×18 | 2 of 7 outside 2 (6.32, 15.07) | 0.11 | 0 of 7 inside |
+| 512×288 / 64×36 | 0.15–0.42 | 0.25 | 3 of 7 inside; 4 at 18–40 |
+
+The 512 grid keeps the old ±225-pixel pan reach by searching ±30 luma texels, uses a 5×5 one-texel match window, box-filters the source into the flow image, and refines each vector with a parabolic sub-pixel fit. The 25-pixel stress period remains unreliable at 4K; a spatial median or a third buffered endpoint is future work. The original 256×144 fixture moved from 0.15 to 0.72 mean error, still well inside its 2.0 budget. With the registered helper, a combined 4K DLSS and generation sample held **58.64 FPS** with 173 generated frames, 135 ms median lag, and no drops or fallbacks.
+
+`node tools/pacing-test.mjs` now records the drawn media time, pair IDs, alpha and repeats for every refresh. The 23.976→60 replay reports **13.9028 and 20.8542 ms** picture-time steps (ratio 1.50), the expected two-endpoint 2:3 pulldown, with no repeats or reversals. Uniform steps need a third buffered endpoint and roughly one source interval of extra delay, so the scheduler was left unchanged and the metric is now guarded.
+
+Review fixes in the same pass: `restore()` drains queued pictures without resetting the learned delay; `attach()` tolerates a detached video; a completed handoff resets the recovery backoff; and a lost WebGPU device retries with 2–30 s backoff (up to five attempts) instead of latching until the tab is hidden.
 
 ## Version 0.17.0 — DLSS Video Enhancer across websites
 

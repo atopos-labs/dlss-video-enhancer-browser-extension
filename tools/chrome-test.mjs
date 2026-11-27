@@ -14,7 +14,7 @@ const monitorTest = mode === "monitor";
 const position = process.env.DLSS_TEST_POSITION;
 if (monitorTest && !/^-?\d+,-?\d+$/.test(position ?? "")) throw Error("Set DLSS_TEST_POSITION to x,y on the 4K display");
 const profile = resolve(".test", mode === "generation-source" ? "chrome-generation-sites" :
-  ["generation-proof", "stream-ui"].includes(mode) ? "chrome-" + mode : "chrome-pipe");
+  ["generation-proof", "generation-proof-4k", "stream-ui"].includes(mode) ? "chrome-" + mode : "chrome-pipe");
 const browser = spawn(chrome, [
   ...(monitorTest ? ["--window-position=" + position, "--window-size=1200,800"] : ["--headless=new"]),
   "--mute-audio", "--remote-debugging-pipe", "--enable-unsafe-extension-debugging",
@@ -65,19 +65,19 @@ browser.stdio[4].on("data", chunk => {
     }
   }
 });
-const call = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
+const call = (method, params = {}, sessionId, timeout = 15000) => new Promise((resolve, reject) => {
   const id = ++messageId;
   pending.set(id, {resolve, reject, timer:setTimeout(() => {
     pending.delete(id);
     reject(Error("CDP did not respond to " + method));
-  }, 15000)});
+  }, timeout)});
   browser.stdio[3].write(JSON.stringify({id, method, params, sessionId}) + "\0");
 });
 let tab;
-const run = async (expression, contextId, userGesture = false) => {
+const run = async (expression, contextId, userGesture = false, timeout = 15000) => {
   const {result, exceptionDetails} = await call("Runtime.evaluate", {
     expression, awaitPromise:true, returnByValue:true, contextId, userGesture
-  }, tab);
+  }, tab, timeout);
   if (exceptionDetails) throw Error(exceptionDetails.exception?.description ?? result.description ?? exceptionDetails.text);
   return result.value;
 };
@@ -392,6 +392,99 @@ try {
         !(result.titleError < 4 && result.disappearanceError < 4)) {
       throw Error("Motion interpolation, cut handling, or overlay protection failed");
     }
+  } else if (mode === "generation-proof-4k") {
+    const result = await run(`(async () => {
+      const width = 3840, height = 2160, margin = 160;
+      const canvas = document.createElement("canvas"), sample = document.createElement("canvas");
+      canvas.width = sample.width = width;
+      canvas.height = sample.height = height;
+      const output = sample.getContext("2d", {willReadFrequently:true});
+      const renderer = await FrameInterpolator.create(canvas, error => console.error(error));
+      const crop = {x: width / 2 - 256, y: height / 2 - 144, w: 512, h: 288};
+      const reference = document.createElement("canvas");
+      reference.width = width;
+      reference.height = height;
+      const ref = reference.getContext("2d", {willReadFrequently:true});
+      // Several incommensurate periods keep the match unambiguous; a single
+      // sinusoid can lock onto a neighbouring period instead of the true shift.
+      function makeTexture(scale) {
+        const texture = document.createElement("canvas");
+        texture.width = width + 2 * margin;
+        texture.height = height + 2 * margin;
+        const tex = texture.getContext("2d", {willReadFrequently:true});
+        const image = tex.createImageData(texture.width, texture.height);
+        const data = image.data;
+        const period = scale * 6.25;
+        const tau = 6.283185307179586;
+        const edgeX = texture.width * 0.41, edgeY = texture.height * 0.63;
+        for (let y = 0; y < texture.height; y++) {
+          const row = y * texture.width;
+          for (let x = 0; x < texture.width; x++) {
+            const value = Math.round(Math.max(0, Math.min(255, 126 +
+              30 * Math.sin(tau * (0.90 * x + 0.44 * y) / period) +
+              20 * Math.sin(tau * (-0.50 * x + 0.86 * y) / (period * 1.83)) +
+              14 * Math.sin(tau * (0.70 * x - 0.70 * y) / (period * 3.1)) +
+              34 * Math.tanh((x - edgeX) / 180) +
+              24 * Math.tanh((y - edgeY) / 140))));
+            const i = 4 * (row + x);
+            data[i] = data[i + 1] = data[i + 2] = value;
+            data[i + 3] = 255;
+          }
+        }
+        tex.putImageData(image, 0, 0);
+        return texture;
+      }
+      function picture(texture, sx, sy) {
+        output.clearRect(0, 0, width, height);
+        output.drawImage(texture, -margin - sx, -margin - sy);
+        return new VideoFrame(sample, {timestamp:0});
+      }
+      function midpoint(texture, sx, sy) {
+        ref.clearRect(0, 0, width, height);
+        ref.drawImage(texture, -margin - sx / 2, -margin - sy / 2);
+        return ref.getImageData(crop.x, crop.y, crop.w, crop.h).data;
+      }
+      function generated(next, a, b, alpha) {
+        if (!renderer.draw(next, a, b, alpha)) throw Error("Missing frame pair");
+        output.drawImage(canvas, 0, 0);
+        return output.getImageData(crop.x, crop.y, crop.w, crop.h).data;
+      }
+      let nextId = 1;
+      function measure(texture, sx, sy) {
+        const id = nextId;
+        nextId += 2;
+        const start = picture(texture, 0, 0);
+        const finish = picture(texture, sx, sy);
+        const truth = midpoint(texture, sx, sy);
+        renderer.remember(start, id);
+        const mid = generated(finish, id, id + 1, 0.5);
+        let error = 0;
+        for (let i = 0; i < mid.length; i += 4) error += Math.abs(mid[i] - truth[i]);
+        const result = error / (crop.w * crop.h);
+        start.close(); finish.close();
+        return result;
+      }
+      const cases = [];
+      for (const scale of [4, 16]) {
+        const texture = makeTexture(scale);
+        for (const [sx, sy] of [[-11,0],[-6,0],[4,0],[7,0],[12,0],[7,-5],[-9,6]]) {
+          cases.push({kind:scale === 4 ? "stress" : "realistic", stress:scale === 4,
+            scale, sx, sy, error:measure(texture, sx, sy)});
+        }
+      }
+      // Matched motion: a 9-texel shift on the old 256 grid is 135 output px at 4K.
+      cases.push({kind:"matched", scale:60, sx:135, sy:0, error:measure(makeTexture(60), 135, 0)});
+      const adapter = renderer.device.adapterInfo;
+      renderer.destroy();
+      return {cases, adapter:{vendor:adapter?.vendor, architecture:adapter?.architecture, fallback:adapter?.isFallbackAdapter}};
+    })().catch(error => ({error:error.message ?? String(error)}))`, isolated.id, false, 180000);
+    console.log(JSON.stringify(result));
+    if (result.error) throw Error(result.error);
+    if (adapterWarning) throw Error(adapterWarning);
+    const failed = result.cases.filter(item => !item.stress && item.error >= 2);
+    if (failed.length) throw Error("4K pan interpolation missed its error budget: " + JSON.stringify(failed));
+    const stressed = result.cases.filter(item => item.stress && item.error >= 2).length;
+    console.log(JSON.stringify({stressed, stressCases:result.cases.filter(item => item.stress).length}));
   } else if (mode === "fsr-ui") {
     const edge = await run(`(async () => {
       const source = document.createElement("canvas"), target = document.createElement("canvas");
