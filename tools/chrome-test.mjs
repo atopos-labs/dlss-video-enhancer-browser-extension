@@ -372,10 +372,10 @@ try {
       const title = new VideoFrame(sample, {timestamp:0});
       renderer.reset();
       renderer.remember(field, 5);
-      const titleDraw = generated(title, 5, 6, 0.6);
+      const titleDraw = generated(title, 5, 6, 0.5);
       renderer.reset();
       renderer.remember(title, 7);
-      const titleGone = generated(field, 7, 8, 0.6);
+      const titleGone = generated(field, 7, 8, 0.5);
       let titleError = 0, disappearanceError = 0, titleCount = 0;
       for (let i = 0; i < titlePixels.length; i += 4) {
         if (titlePixels[i + 1] > 95) continue;

@@ -1,3 +1,7 @@
+const flowWidth = 512, flowHeight = 288;
+const tileWidth = 64, tileHeight = 36;
+const panRadius = 30;
+
 const interpolationVertex = `
 struct VertexOutput {
   @builtin(position) position: vec4f,
@@ -14,7 +18,7 @@ const interpolationLuma = `
 @fragment fn fragment(in: VertexOutput) -> @location(0) vec4f {
   // Area-filter the source into the 512x288 flow image. Four taps near one
   // point aliased fine 4K detail, which made the motion search unreliable.
-  let texel = vec2f(1.0 / 512.0, 1.0 / 288.0);
+  let texel = vec2f(1.0 / ${flowWidth}.0, 1.0 / ${flowHeight}.0);
   var color = vec3f(0.0);
   for (var y = 0; y < 4; y++) {
     for (var x = 0; x < 4; x++) {
@@ -32,7 +36,7 @@ const interpolationPanCosts = `
 @group(0) @binding(0) var previous: texture_2d<f32>;
 @group(0) @binding(1) var next: texture_2d<f32>;
 @fragment fn fragment(in: VertexOutput) -> @location(0) vec4f {
-  let delta = vec2i(in.position.xy) - vec2i(30);
+  let delta = vec2i(in.position.xy) - vec2i(${panRadius});
   let size = vec2i(textureDimensions(previous));
   var cost = 0.0;
   for (var y = 0; y < 6; y++) {
@@ -47,15 +51,15 @@ const interpolationPanCosts = `
 const interpolationPan = `
 @group(0) @binding(0) var costs: texture_2d<f32>;
 @fragment fn fragment() -> @location(0) vec4f {
-  var winner = vec2i(30);
+  var winner = vec2i(${panRadius});
   var best = textureLoad(costs, winner, 0).r;
-  for (var y = 0; y < 61; y++) {
-    for (var x = 0; x < 61; x++) {
+  for (var y = 0; y < ${2 * panRadius + 1}; y++) {
+    for (var x = 0; x < ${2 * panRadius + 1}; x++) {
       let cost = textureLoad(costs, vec2i(x,y), 0).r;
       if (cost < best) { best = cost; winner = vec2i(x,y); }
     }
   }
-  return vec4f(vec2f(winner - 30), 0, 1);
+  return vec4f(vec2f(winner - ${panRadius}), 0, 1);
 }`;
 
 const interpolationMotion = `
@@ -126,11 +130,28 @@ fn search(origin: texture_2d<f32>, destination: texture_2d<f32>, p: vec2i, pan: 
 
 const interpolationFilter = `
 @group(0) @binding(0) var motion: texture_2d<f32>;
-@group(0) @binding(1) var history: texture_2d<f32>;
-@group(0) @binding(2) var<uniform> params: vec4f;
-@group(0) @binding(3) var cutMask: texture_2d<f32>;
+@group(0) @binding(1) var previous: texture_2d<f32>;
+@group(0) @binding(2) var next: texture_2d<f32>;
+
+fn sampleLuma(image: texture_2d<f32>, p: vec2i, limit: vec2i) -> f32 {
+  return textureLoad(image, clamp(p, vec2i(0), limit), 0).r;
+}
+
+fn tileCost(previous: texture_2d<f32>, next: texture_2d<f32>, center: vec2i, delta: vec2i, limit: vec2i) -> f32 {
+  var error = 0.0;
+  for (var y = -2; y <= 2; y++) {
+    for (var x = -2; x <= 2; x++) {
+      let p = clamp(center + vec2i(x, y) * 2, vec2i(0), limit);
+      error += abs(sampleLuma(previous, p, limit) - sampleLuma(next, clamp(p + delta, vec2i(0), limit), limit));
+    }
+  }
+  return error / 25.0;
+}
+
 @fragment fn fragment(in: VertexOutput) -> @location(0) vec4f {
+  let flow = vec2f(${flowWidth}.0, ${flowHeight}.0);
   let size = vec2i(textureDimensions(motion));
+  let limit = vec2i(flow) - 1;
   let p = clamp(vec2i(in.uv * vec2f(size)), vec2i(0), size - 1);
   let center = textureLoad(motion, p, 0);
   var best = center;
@@ -144,18 +165,30 @@ const interpolationFilter = `
       for (var j = -1; j <= 1; j++) {
         for (var i = -1; i <= 1; i++) {
           let other = textureLoad(motion, clamp(p + vec2i(i, j), vec2i(0), size - 1), 0);
-          score += length(candidate.xy - other.xy) + length(candidate.zw - other.zw);
+          score += length((candidate.xy - other.xy) * flow) + length((candidate.zw - other.zw) * flow);
         }
       }
       if (score < bestScore) { bestScore = score; best = candidate; }
     }
   }
-  let deviation = length(center.xy - best.xy) + length(center.zw - best.zw);
-  let filtered = mix(center, best, smoothstep(1.5, 3.0, deviation));
-  // Blend with the previous pair so a one-pair estimate wobble cannot flicker.
-  // Reset the history on a cut, where the two pairs describe unrelated scenes.
-  let weight = params.x * (1.0 - textureLoad(cutMask, vec2i(0), 0).r);
-  return mix(filtered, textureLoad(history, p, 0), weight);
+  var spread = 0.0;
+  for (var j = -1; j <= 1; j++) {
+    for (var i = -1; i <= 1; i++) {
+      let other = textureLoad(motion, clamp(p + vec2i(i, j), vec2i(0), size - 1), 0);
+      spread = max(spread, length((best.xy - other.xy) * flow) + length((best.zw - other.zw) * flow));
+    }
+  }
+  let deviation = length((center.xy - best.xy) * flow) + length((center.zw - best.zw) * flow);
+  // Also require the medoid to match both endpoints better than the centre.
+  // A small moving subject keeps its own vector because the centre has the lower cost.
+  let c = clamp(vec2i((vec2f(p) + vec2f(0.5)) * flow / vec2f(size)), vec2i(0), limit);
+  let centerCost = tileCost(previous, next, c, vec2i(round(center.xy * flow)), limit) +
+    tileCost(next, previous, c, vec2i(round(center.zw * flow)), limit);
+  let medoidCost = tileCost(previous, next, c, vec2i(round(best.xy * flow)), limit) +
+    tileCost(next, previous, c, vec2i(round(best.zw * flow)), limit);
+  let better = select(0.0, 1.0, medoidCost + 0.002 < centerCost);
+  let replace = smoothstep(2.0, 4.0, deviation) * (1.0 - smoothstep(2.0, 4.0, spread)) * better;
+  return mix(center, best, replace);
 }`;
 
 const interpolationCut = `
@@ -286,22 +319,15 @@ class FrameInterpolator {
     this.sampler = device.createSampler({ minFilter:"linear", magFilter:"linear" });
     const texture = (size, format, usage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING) =>
       device.createTexture({ size, format, usage });
-    this.luma = [texture([512,288], "r8unorm"), texture([512,288], "r8unorm")];
-    this.panCosts = texture([61,61], "r16float");
+    this.luma = [texture([flowWidth, flowHeight], "r8unorm"), texture([flowWidth, flowHeight], "r8unorm")];
+    this.panCosts = texture([2 * panRadius + 1, 2 * panRadius + 1], "r16float");
     this.camera = texture([1,1], "rgba16float");
-    this.motion = texture([64,36], "rgba16float");
-    this.filteredMotion = texture([64,36], "rgba16float",
-      GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC);
-    this.motionHistory = texture([64,36], "rgba16float",
-      GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST);
+    this.motion = texture([tileWidth, tileHeight], "rgba16float");
+    this.filteredMotion = texture([tileWidth, tileHeight], "rgba16float");
     this.cut = texture([1,1], "rgba8unorm");
-    this.disocclusion = texture([64,36], "r8unorm");
+    this.disocclusion = texture([tileWidth, tileHeight], "r8unorm");
     this.uniforms = device.createBuffer({size:16, usage:GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
     this.weights = new Float32Array(4);
-    this.filterUniforms = device.createBuffer({size:16, usage:GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
-    this.filterWeights = new Float32Array(4);
-    this.clearMotion = new Uint16Array(64 * 36 * 4);
-    this.historyValid = false;
   }
 
   remember(frame, id) {
@@ -339,12 +365,8 @@ class FrameInterpolator {
       this.renderPass(encoder, this.pipelines[1], this.motion, [...luma, this.camera.createView()]);
       // Cut detection uses the raw field so the median cannot hide a scene change.
       this.renderPass(encoder, this.pipelines[2], this.cut, [...luma, this.motion.createView()]);
-      this.filterWeights[0] = this.historyValid ? 0.35 : 0;
-      device.queue.writeBuffer(this.filterUniforms, 0, this.filterWeights);
       this.renderPass(encoder, this.pipelines[7], this.filteredMotion,
-        [this.motion.createView(), this.motionHistory.createView(), {buffer:this.filterUniforms}, this.cut.createView()]);
-      encoder.copyTextureToTexture({texture:this.filteredMotion}, {texture:this.motionHistory}, [64,36]);
-      this.historyValid = true;
+        [this.motion.createView(), luma[0], luma[1]]);
       this.renderPass(encoder, this.pipelines[3], this.disocclusion, [...luma, this.filteredMotion.createView()]);
       this.nextId = nextId;
     }
@@ -360,9 +382,6 @@ class FrameInterpolator {
     this.previous?.close();
     this.previous = undefined;
     this.nextId = undefined;
-    this.historyValid = false;
-    this.device.queue.writeTexture({texture: this.motionHistory}, this.clearMotion,
-      {bytesPerRow: 64 * 8, rowsPerImage: 36}, [64, 36]);
   }
 
   destroy() {

@@ -1,13 +1,17 @@
-# DLSS Video Enhancer 0.18.3
+# DLSS Video Enhancer 0.18.4
 
-Reduces frame-generation shimmer. Motion vectors now pass through a 3×3 medoid outlier filter and blend 35% with the previous pair, reset on a hard cut. The mismatch weight uses a smoothstep instead of a hard switch at the midpoint. The 4K pan fixture and the stock cut/title checks still pass; combined 4K DLSS and generation held 60.0 FPS with 180 generated frames, 112 ms median lag, and no drops or fallbacks.
+Corrects the 0.18.3 shimmer pass after review. The 35% temporal blend is removed: it could carry motion from a cut into the next shot and had no regression test. The 3×3 medoid filter was comparing normalized flow against texel thresholds, so it never replaced anything. It now measures in luma texels and replaces a vector only when the neighbourhood is coherent and the medoid matches both endpoints better, which keeps a small moving subject on its own vector. Flow, tile and pan sizes are defined once. The stock proof now also checks the foreground title at the α = 0.5 midpoint.
 
 ## Install or update
 
-- **Chrome ZIP** (`DLSS-Video-Enhancer-0.18.3-chrome.zip`). Extract it and select the extracted folder using **Load unpacked** in Chrome developer mode. Standalone frame generation requires hardware WebGPU and SDR video below 30 FPS.
-- **Source ZIP** (`DLSS-Video-Enhancer-0.18.3-source.zip`). Load its `extension` subfolder. For RTX upscaling, follow the Windows helper build and registration steps in the [README](README.md#build-and-register-the-windows-helper-for-dlss).
+- **Chrome ZIP** (`DLSS-Video-Enhancer-0.18.4-chrome.zip`). Extract it and select the extracted folder using **Load unpacked** in Chrome developer mode. Standalone frame generation requires hardware WebGPU and SDR video below 30 FPS.
+- **Source ZIP** (`DLSS-Video-Enhancer-0.18.4-source.zip`). Load its `extension` subfolder. For RTX upscaling, follow the Windows helper build and registration steps in the [README](README.md#build-and-register-the-windows-helper-for-dlss).
 - **Existing installations**. Update the files in the same unpacked extension folder, reload the extension, and refresh open video tabs.
 - **Checksums**. Compare the ZIP's SHA-256 hash with its entry in `SHA256SUMS.txt`.
+
+## 0.18.3
+
+Reduced frame-generation shimmer with a medoid filter and a 35% temporal blend of the motion field, plus a smoothstep mismatch weight. The temporal blend was removed in 0.18.4.
 
 ## 0.18.2
 
