@@ -174,6 +174,7 @@ fn tileCost(previous: texture_2d<f32>, next: texture_2d<f32>, center: vec2i, del
   var spread = 0.0;
   for (var j = -1; j <= 1; j++) {
     for (var i = -1; i <= 1; i++) {
+      if (i == 0 && j == 0) { continue; }
       let other = textureLoad(motion, clamp(p + vec2i(i, j), vec2i(0), size - 1), 0);
       spread = max(spread, length((best.xy - other.xy) * flow) + length((best.zw - other.zw) * flow));
     }
@@ -227,21 +228,34 @@ fn sampleLuma(image: texture_2d<f32>, p: vec2i, size: vec2i) -> f32 {
   let tiles = vec2i(textureDimensions(motion));
   let center = vec2i(in.uv * vec2f(size));
   var uncovered = 0u;
+  var bothUncovered = 0u;
+  var positive = 0.0;
+  var negative = 0.0;
   // Include adjoining tiles so that a stroke and its nearby background use the same endpoint.
   for (var y = -8; y <= 8; y += 2) {
     for (var x = -8; x <= 8; x += 2) {
       let p = clamp(center + vec2i(x, y), vec2i(0), size - 1);
       let a = sampleLuma(previous, p, size);
       let b = sampleLuma(next, p, size);
-      if (abs(a - b) > 0.105) {
+      let change = a - b;
+      if (change > 0.04) { positive += change; }
+      if (change < -0.04) { negative -= change; }
+      if (abs(change) > 0.105) {
         let flow = textureLoad(motion, p * tiles / size, 0) * vec4f(vec2f(size), vec2f(size));
         let errorA = abs(a - sampleLuma(next, p + vec2i(round(flow.xy)), size));
         let errorB = abs(b - sampleLuma(previous, p + vec2i(round(flow.zw)), size));
         uncovered += select(0u, 1u, max(errorA, errorB) > 0.115);
+        bothUncovered += select(0u, 1u, min(errorA, errorB) > 0.115);
       }
     }
   }
-  return vec4f(smoothstep(3.0, 8.0, f32(uncovered)), 0, 0, 1);
+  // A translating stroke loses luma on one side and gains it on the other.
+  // Count only failures in both directions as coverage there; a one-sided
+  // appearance or disappearance keeps the original vote.
+  let balanced = min(positive, negative) > 0.04 &&
+    min(positive, negative) > 0.45 * max(positive, negative);
+  let votes = select(uncovered, bothUncovered, balanced);
+  return vec4f(smoothstep(3.0, 8.0, f32(votes)), 0, 0, 1);
 }`;
 
 const interpolationDraw = `

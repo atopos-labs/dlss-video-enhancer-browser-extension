@@ -1,13 +1,17 @@
-# DLSS Video Enhancer 0.18.4
+# DLSS Video Enhancer 0.18.5
 
-Corrects the 0.18.3 shimmer pass after review. The 35% temporal blend is removed: it could carry motion from a cut into the next shot and had no regression test. The 3×3 medoid filter was comparing normalized flow against texel thresholds, so it never replaced anything. It now measures in luma texels and replaces a vector only when the neighbourhood is coherent and the medoid matches both endpoints better, which keeps a small moving subject on its own vector. Flow, tile and pan sizes are defined once. The stock proof now also checks the foreground title at the α = 0.5 midpoint.
+Thin-line and anime line-art improvements. The disocclusion vote now counts only failures in both warp directions when a stroke both gains and loses luma, so a translating line keeps a single endpoint instead of jumping. The medoid filter's spread no longer includes the centre, which had capped its replacement weight at 25% and left outliers in place. A line-art benchmark with 2, 4, and 6 px straight strokes at 4K is included and reports the remaining limit. A 1024×576 guide experiment reduced line centroid error from 3.25 to 1.54 px and line-mass error from 0.89 to 0.27, but regressed large smooth pans (6.9 mean error on the 135 px matched case), so it is not enabled in this build.
 
 ## Install or update
 
-- **Chrome ZIP** (`DLSS-Video-Enhancer-0.18.4-chrome.zip`). Extract it and select the extracted folder using **Load unpacked** in Chrome developer mode. Standalone frame generation requires hardware WebGPU and SDR video below 30 FPS.
-- **Source ZIP** (`DLSS-Video-Enhancer-0.18.4-source.zip`). Load its `extension` subfolder. For RTX upscaling, follow the Windows helper build and registration steps in the [README](README.md#build-and-register-the-windows-helper-for-dlss).
+- **Chrome ZIP** (`DLSS-Video-Enhancer-0.18.5-chrome.zip`). Extract it and select the extracted folder using **Load unpacked** in Chrome developer mode. Standalone frame generation requires hardware WebGPU and SDR video below 30 FPS.
+- **Source ZIP** (`DLSS-Video-Enhancer-0.18.5-source.zip`). Load its `extension` subfolder. For RTX upscaling, follow the Windows helper build and registration steps in the [README](README.md#build-and-register-the-windows-helper-for-dlss).
 - **Existing installations**. Update the files in the same unpacked extension folder, reload the extension, and refresh open video tabs.
 - **Checksums**. Compare the ZIP's SHA-256 hash with its entry in `SHA256SUMS.txt`.
+
+## 0.18.4
+
+Corrected the 0.18.3 shimmer pass after review. The 35% temporal blend was removed because it could carry motion from a cut into the next shot; the medoid filter now measures in luma texels and requires a coherent neighbourhood plus a better bidirectional luma match; flow, tile and pan sizes are defined once.
 
 ## 0.18.3
 

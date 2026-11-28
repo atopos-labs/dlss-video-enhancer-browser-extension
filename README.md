@@ -97,7 +97,7 @@ The native build pins NVIDIA DLSS SDK **310.9.16**, cpp-httplib, LZ4, and the NV
 To regenerate the two release ZIPs and SHA-256 checksums from the tagged source, run:
 
 ```powershell
-.\tools\package-release.ps1 -Ref v0.18.4
+.\tools\package-release.ps1 -Ref v0.18.5
 ```
 
-The assets are written to `build/release/v0.18.4/`. [GitHub release instructions](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository)
+The assets are written to `build/release/v0.18.5/`. [GitHub release instructions](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository)

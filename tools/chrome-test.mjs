@@ -478,11 +478,90 @@ try {
             scale, sx, sy, error:measure(texture, sx, sy)});
         }
       }
+      // Anime-style line art: straight strokes over a low-contrast pan.
+      function makeLineTexture(lineWidth) {
+        const texture = document.createElement("canvas");
+        texture.width = width + 2 * margin;
+        texture.height = height + 2 * margin;
+        const tex = texture.getContext("2d", {willReadFrequently:true});
+        const image = tex.createImageData(texture.width, texture.height);
+        const data = image.data;
+        const tau = 6.283185307179586;
+        for (let y = 0; y < texture.height; y++) {
+          const row = y * texture.width;
+          for (let x = 0; x < texture.width; x++) {
+            const value = Math.round(Math.max(0, Math.min(255, 215 +
+              14 * Math.sin(tau * (0.9 * x + 0.44 * y) / 40) +
+              11 * Math.sin(tau * (-0.5 * x + 0.86 * y) / 73) +
+              8 * Math.sin(tau * (0.7 * x - 0.7 * y) / 127))));
+            const i = 4 * (row + x);
+            data[i] = data[i + 1] = data[i + 2] = value;
+            data[i + 3] = 255;
+          }
+        }
+        tex.putImageData(image, 0, 0);
+        tex.fillStyle = "#181818";
+        for (const offset of [64, 170, 305, 410]) {
+          tex.fillRect(margin + crop.x + offset, 0, lineWidth, texture.height);
+        }
+        for (const offset of [52, 133, 218]) {
+          tex.fillRect(0, margin + crop.y + offset, texture.width, lineWidth);
+        }
+        return texture;
+      }
+      function lineMetrics(texture, sx, sy) {
+        const id = nextId;
+        nextId += 2;
+        const start = picture(texture, 0, 0);
+        const finish = picture(texture, sx, sy);
+        const truth = midpoint(texture, sx, sy);
+        renderer.reset();
+        renderer.remember(start, id);
+        const mid = generated(finish, id, id + 1, 0.5);
+        const ink = value => Math.max(0, 180 - value);
+        let centroid = 0, centroidCount = 0, maxMass = 0;
+        function profile(axis, center) {
+          let truthSum = 0, truthWeight = 0, midSum = 0, midWeight = 0;
+          if (axis === "x") {
+            for (let y = 90; y < 130; y++) for (let x = center - 10; x <= center + 10; x++) {
+              const i = 4 * (y * crop.w + x);
+              const t = ink(truth[i]), m = ink(mid[i]);
+              truthSum += x * t; truthWeight += t;
+              midSum += x * m; midWeight += m;
+            }
+          } else {
+            for (let x = 90; x < 130; x++) for (let y = center - 10; y <= center + 10; y++) {
+              const i = 4 * (y * crop.w + x);
+              const t = ink(truth[i]), m = ink(mid[i]);
+              truthSum += y * t; truthWeight += t;
+              midSum += y * m; midWeight += m;
+            }
+          }
+          if (truthWeight < 1 || midWeight < 1) return;
+          centroid += Math.abs(midSum / midWeight - truthSum / truthWeight);
+          centroidCount++;
+          maxMass = Math.max(maxMass, Math.abs(midWeight - truthWeight) / truthWeight);
+        }
+        for (const offset of [64, 170, 305, 410]) profile("x", offset - sx / 2);
+        for (const offset of [52, 133, 218]) profile("y", offset - sy / 2);
+        start.close(); finish.close();
+        return {centroid: centroid / Math.max(1, centroidCount), mass: maxMass, samples: centroidCount};
+      }
+      const lineArt = [];
+      for (const lineWidth of [2, 4, 6]) {
+        const texture = makeLineTexture(lineWidth);
+        for (const [sx, sy] of [[2,1],[-4,3],[7,4],[12,0]]) {
+          lineArt.push({lineWidth, sx, sy, ...lineMetrics(texture, sx, sy)});
+        }
+      }
       // Matched motion: a 9-texel shift on the old 256 grid is 135 output px at 4K.
       cases.push({kind:"matched", scale:60, sx:135, sy:0, error:measure(makeTexture(60), 135, 0)});
       const adapter = renderer.device.adapterInfo;
       renderer.destroy();
-      return {cases, adapter:{vendor:adapter?.vendor, architecture:adapter?.architecture, fallback:adapter?.isFallbackAdapter}};
+      const maxCentroid = Math.max(...lineArt.map(item => item.centroid));
+      const maxMass = Math.max(...lineArt.map(item => item.mass));
+      return {cases, lineArt, maxCentroid, maxMass,
+        adapter:{vendor:adapter?.vendor, architecture:adapter?.architecture, fallback:adapter?.isFallbackAdapter}};
     })().catch(error => ({error:error.message ?? String(error)}))`, isolated.id, false, 180000);
     console.log(JSON.stringify(result));
     if (result.error) throw Error(result.error);
@@ -490,7 +569,10 @@ try {
     const failed = result.cases.filter(item => !item.stress && item.error >= 2);
     if (failed.length) throw Error("4K pan interpolation missed its error budget: " + JSON.stringify(failed));
     const stressed = result.cases.filter(item => item.stress && item.error >= 2).length;
-    console.log(JSON.stringify({stressed, stressCases:result.cases.filter(item => item.stress).length}));
+    console.log(JSON.stringify({stressed, stressCases:result.cases.filter(item => item.stress).length,
+      lineArt:{maxCentroid:result.maxCentroid, maxMass:result.maxMass, cases:result.lineArt}}));
+    const lineFailed = result.lineArt.filter(item => item.centroid >= 4 || item.mass >= 1);
+    if (lineFailed.length) throw Error("Line-art regression: " + JSON.stringify(lineFailed));
   } else if (mode === "fsr-ui") {
     const edge = await run(`(async () => {
       const source = document.createElement("canvas"), target = document.createElement("canvas");
