@@ -566,10 +566,14 @@ function place() {
   const offset = overlay.offsetParent;
   if (!offset) return false;
   const parent = offset.getBoundingClientRect();
-  overlay.style.left = (rect.left - parent.left - offset.clientLeft + offset.scrollLeft) + "px";
-  overlay.style.top = (rect.top - parent.top - offset.clientTop + offset.scrollTop) + "px";
-  overlay.style.width = rect.width + "px";
-  overlay.style.height = rect.height + "px";
+  // Convert viewport pixels to the containing block's CSS coordinates before positioning.
+  const {offsetWidth, offsetHeight} = offset;
+  const scaleX = parent.width && offsetWidth ? parent.width / offsetWidth : 1;
+  const scaleY = parent.height && offsetHeight ? parent.height / offsetHeight : 1;
+  overlay.style.left = ((rect.left - parent.left) / scaleX - offset.clientLeft + offset.scrollLeft) + "px";
+  overlay.style.top = ((rect.top - parent.top) / scaleY - offset.clientTop + offset.scrollTop) + "px";
+  overlay.style.width = (rect.width / scaleX) + "px";
+  overlay.style.height = (rect.height / scaleY) + "px";
   if (debugHud.classList.contains("dlss-generic-hud")) {
     for (const prop of ["left", "top", "width", "height"]) debugHud.style[prop] = overlay.style[prop];
   }
@@ -1073,7 +1077,7 @@ function captureGenerationFrame(meta) {
     status = video.mediaKeys ? "Protected video. Showing the original." : "Showing the original.";
     return;
   }
-  if (!generationInterval || generationError) return;
+  if (!generationInterval) return;
   prepareInterpolation();
   if (!generationRenderer) return;
   const started = performance.now();

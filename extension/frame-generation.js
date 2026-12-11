@@ -1,6 +1,8 @@
 const flowWidth = 512, flowHeight = 288;
 const tileWidth = 64, tileHeight = 36;
 const panRadius = 30;
+const finePanRadius = 16;
+const finePanSize = 2 * finePanRadius + 1;
 
 const interpolationVertex = `
 struct VertexOutput {
@@ -60,6 +62,77 @@ const interpolationPan = `
     }
   }
   return vec4f(vec2f(winner - ${panRadius}), 0, 1);
+}`;
+
+// Check small whole-picture translations at source pixel spacing. The coarse
+// guide can lose thin strokes and confuse adjacent periods of a fine texture.
+const finePanSampling = `
+@group(0) @binding(0) var linearSampler: sampler;
+@group(0) @binding(1) var previous: texture_external;
+@group(0) @binding(2) var next: texture_external;
+fn panError(shift: vec2f) -> f32 {
+  var error = 0.0;
+  for (var y = 0; y < 8; y++) {
+    for (var x = 0; x < 8; x++) {
+      let jitter = fract(f32(x + 8 * y) * vec2f(0.75487766, 0.56984029));
+      let uv = vec2f(0.1) + (vec2f(f32(x), f32(y)) + 0.2 + 0.6 * jitter) * 0.1;
+      let a = textureSampleBaseClampToEdge(previous, linearSampler, uv).rgb;
+      let b = textureSampleBaseClampToEdge(next, linearSampler, uv + shift).rgb;
+      let diff = abs(a - b);
+      error += min(0.12, max(diff.r, max(diff.g, diff.b)));
+    }
+  }
+  return error / 64.0;
+}`;
+
+const interpolationFinePanCosts = finePanSampling + `
+@fragment fn fragment(in: VertexOutput) -> @location(0) vec4f {
+  let shift = (floor(in.position.xy) - vec2f(${finePanRadius}.0)) / vec2f(textureDimensions(previous));
+  return vec4f(panError(shift), 0, 0, 1);
+}`;
+
+const interpolationFinePan = finePanSampling + `
+@group(0) @binding(3) var costs: texture_2d<f32>;
+
+@fragment fn fragment() -> @location(0) vec4f {
+  let center = vec2i(${finePanRadius});
+  let stationary = textureLoad(costs, center, 0).r;
+  var winner = center;
+  var best = stationary;
+  for (var y = 0; y < ${finePanSize}; y++) {
+    for (var x = 0; x < ${finePanSize}; x++) {
+      let p = vec2i(x, y);
+      let cost = textureLoad(costs, p, 0).r;
+      if (cost < best) { best = cost; winner = p; }
+    }
+  }
+  // Require an almost exact match that beats the stationary picture. Reject
+  // competing distant matches on strongly repeating patterns.
+  if (best > 0.02 || stationary - best < 0.003) { return vec4f(0); }
+  let integerShift = vec2f(winner - center);
+  var shift = integerShift;
+  if (best > 0.001) {
+    let texel = 1.0 / vec2f(textureDimensions(previous));
+    // Refine both axes together because diagonal edges couple their errors.
+    for (var y = -3; y <= 3; y++) {
+      for (var x = -3; x <= 3; x++) {
+        let candidate = integerShift + 0.25 * vec2f(f32(x), f32(y));
+        let cost = panError(candidate * texel);
+        if (cost < best) { best = cost; shift = candidate; }
+      }
+    }
+  }
+  if (best > 0.008 || stationary - best < 0.003 || best > stationary * 0.5) { return vec4f(0); }
+  for (var y = 0; y < ${finePanSize}; y++) {
+    for (var x = 0; x < ${finePanSize}; x++) {
+      let p = vec2i(x, y);
+      let distance = abs(p - winner);
+      if (max(distance.x, distance.y) > 2 && textureLoad(costs, p, 0).r < best + 0.001) {
+        return vec4f(0);
+      }
+    }
+  }
+  return vec4f(shift, 1, 0);
 }`;
 
 const interpolationMotion = `
@@ -266,10 +339,22 @@ const interpolationDraw = `
 @group(0) @binding(4) var cut: texture_2d<f32>;
 @group(0) @binding(5) var<uniform> time: vec4f;
 @group(0) @binding(6) var disocclusion: texture_2d<f32>;
+@group(0) @binding(7) var finePan: texture_2d<f32>;
 
 fn endpoint(uv: vec2f, alpha: f32) -> vec4f {
   if (alpha < 0.5) { return textureSampleBaseClampToEdge(previous, linearSampler, uv); }
   return textureSampleBaseClampToEdge(next, linearSampler, uv);
+}
+
+fn reprojectThroughPixelGrid(picture: texture_external, uv: vec2f, shift: vec2f, texel: vec2f) -> vec3f {
+  let pixel = uv / texel - 0.5;
+  let fraction = fract(pixel);
+  let source = (floor(pixel) + 0.5) * texel - shift;
+  let a = textureSampleBaseClampToEdge(picture, linearSampler, source).rgb;
+  let b = textureSampleBaseClampToEdge(picture, linearSampler, source + vec2f(texel.x, 0)).rgb;
+  let c = textureSampleBaseClampToEdge(picture, linearSampler, source + vec2f(0, texel.y)).rgb;
+  let d = textureSampleBaseClampToEdge(picture, linearSampler, source + texel).rgb;
+  return mix(mix(a, b, fraction.x), mix(c, d, fraction.x), fraction.y);
 }
 
 @fragment fn fragment(in: VertexOutput) -> @location(0) vec4f {
@@ -278,6 +363,28 @@ fn endpoint(uv: vec2f, alpha: f32) -> vec4f {
   // Retain the approaching endpoint on hard edits and flashes.
   if (textureLoad(cut, vec2i(0), 0).r > 0.5) {
     return endpoint(uv, alpha);
+  }
+  if (time.y > 0.5) {
+    let pan = textureLoad(finePan, vec2i(0), 0);
+    if (pan.z > 0.5) {
+      let texel = 1.0 / vec2f(textureDimensions(previous));
+      let shift = pan.xy * texel;
+      let previousUV = uv - shift * alpha;
+      let nextUV = uv + shift * (1.0 - alpha);
+      let a = textureSampleBaseClampToEdge(previous, linearSampler, previousUV);
+      let b = textureSampleBaseClampToEdge(next, linearSampler, nextUV);
+      if (length(a.rgb - b.rgb) < 0.06) { return mix(a, b, alpha); }
+      if (any(abs(pan.xy - round(pan.xy)) > vec2f(0.05))) {
+        // A fractional shift samples the two endpoints at different phases. Check
+        // whether resampling through the other pixel grid explains the difference.
+        let resamplingTolerance = 0.32;
+        let expectedNext = reprojectThroughPixelGrid(previous, nextUV, shift, texel);
+        if (length(expectedNext - b.rgb) < resamplingTolerance) { return mix(a, b, alpha); }
+        let expectedPrevious = reprojectThroughPixelGrid(next, previousUV, -shift, texel);
+        if (length(expectedPrevious - a.rgb) < resamplingTolerance) { return mix(a, b, alpha); }
+      }
+      // Independently moving or uncovered pixels still use the local motion field.
+    }
   }
   let hold = textureSampleLevel(disocclusion, linearSampler, uv, 0).r;
   if (hold > 0.98) { return endpoint(uv, alpha); }
@@ -302,8 +409,9 @@ class FrameInterpolator {
     try {
       const format = navigator.gpu.getPreferredCanvasFormat();
       const shaders = [interpolationLuma, interpolationMotion, interpolationCut, interpolationDisocclusion, interpolationDraw,
-        interpolationPanCosts, interpolationPan, interpolationFilter];
-      const targetFormats = ["r8unorm", "rgba16float", "rgba8unorm", "r8unorm", format, "r16float", "rgba16float", "rgba16float"];
+        interpolationPanCosts, interpolationPan, interpolationFilter, interpolationFinePanCosts, interpolationFinePan];
+      const targetFormats = ["r8unorm", "rgba16float", "rgba8unorm", "r8unorm", format,
+        "r16float", "rgba16float", "rgba16float", "r16float", "rgba16float"];
       const pipelines = await Promise.all(shaders.map(async (source, index) => {
         const module = device.createShaderModule({ code: interpolationVertex + "\n" + source });
         const compilation = await module.getCompilationInfo();
@@ -336,6 +444,8 @@ class FrameInterpolator {
     this.luma = [texture([flowWidth, flowHeight], "r8unorm"), texture([flowWidth, flowHeight], "r8unorm")];
     this.panCosts = texture([2 * panRadius + 1, 2 * panRadius + 1], "r16float");
     this.camera = texture([1,1], "rgba16float");
+    this.finePanCosts = texture([finePanSize, finePanSize], "r16float");
+    this.finePan = texture([1,1], "rgba16float");
     this.motion = texture([tileWidth, tileHeight], "rgba16float");
     this.filteredMotion = texture([tileWidth, tileHeight], "rgba16float");
     this.cut = texture([1,1], "rgba8unorm");
@@ -370,6 +480,7 @@ class FrameInterpolator {
     const previousTexture = device.importExternalTexture({source:this.previous});
     const nextTexture = device.importExternalTexture({source:next});
     const encoder = device.createCommandEncoder();
+    const refinePan = next.displayWidth >= 1920;
     if (nextId !== this.nextId) {
       const luma = this.luma.map(texture => texture.createView());
       if (!this.previousLumaReady) this.renderPass(encoder, this.pipelines[0], this.luma[0], [this.sampler, previousTexture]);
@@ -382,12 +493,19 @@ class FrameInterpolator {
       this.renderPass(encoder, this.pipelines[7], this.filteredMotion,
         [this.motion.createView(), luma[0], luma[1]]);
       this.renderPass(encoder, this.pipelines[3], this.disocclusion, [...luma, this.filteredMotion.createView()]);
+      if (refinePan) {
+        this.renderPass(encoder, this.pipelines[8], this.finePanCosts, [this.sampler, previousTexture, nextTexture]);
+        this.renderPass(encoder, this.pipelines[9], this.finePan,
+          [this.sampler, previousTexture, nextTexture, this.finePanCosts.createView()]);
+      }
       this.nextId = nextId;
     }
     this.weights[0] = alpha;
+    this.weights[1] = Number(refinePan);
     device.queue.writeBuffer(this.uniforms, 0, this.weights);
     this.renderPass(encoder, this.pipelines[4], this.context.getCurrentTexture(), [this.sampler, previousTexture,
-      nextTexture, this.filteredMotion.createView(), this.cut.createView(), {buffer:this.uniforms}, this.disocclusion.createView()]);
+      nextTexture, this.filteredMotion.createView(), this.cut.createView(), {buffer:this.uniforms},
+      this.disocclusion.createView(), this.finePan.createView()]);
     device.queue.submit([encoder.finish()]);
     return true;
   }

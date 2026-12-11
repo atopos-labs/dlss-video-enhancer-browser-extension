@@ -94,10 +94,10 @@ FSR 1 runs a WebGPU port of AMD's spatial EASU upscaling and RCAS sharpening pas
 
 The native build pins NVIDIA DLSS SDK **310.9.16**, cpp-httplib, LZ4, and the NVENC headers. The per-frame input approach draws on the DLSS backend in `dlss5-video-player`. Project-wide licensing is pending. [Pinned dependencies](tools/fetch-deps.ps1) · [NVIDIA SDK license](https://github.com/NVIDIA/DLSS/blob/v310.9.16/LICENSE.txt) · [Reference implementation](https://github.com/2600th/dlss5-video-player/blob/c6bfdb3b2ecf8003b1d33b51b0da517459fafed0/src/DLSSBackend.cpp)
 
-To regenerate the two release ZIPs and SHA-256 checksums from the tagged source, run:
+To generate the two release ZIPs and SHA-256 checksums from the current Git commit, run:
 
 ```powershell
-.\tools\package-release.ps1 -Ref v0.18.5
+.\tools\package-release.ps1
 ```
 
-The assets are written to `build/release/v0.18.5/`. [GitHub release instructions](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository)
+The assets are written to `build/release/v0.18.5/`. Pass `-Ref` with an existing tag or commit to package a specific revision. [GitHub release instructions](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository)

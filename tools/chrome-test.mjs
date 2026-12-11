@@ -439,14 +439,18 @@ try {
         tex.putImageData(image, 0, 0);
         return texture;
       }
-      function picture(texture, sx, sy) {
+      function picture(texture, sx, sy, title = false) {
         output.clearRect(0, 0, width, height);
         output.drawImage(texture, -margin - sx, -margin - sy);
+        if (title) {
+          output.fillStyle = "#ff2030";
+          output.fillRect(crop.x + 224, crop.y + 76, 48, 24);
+        }
         return new VideoFrame(sample, {timestamp:0});
       }
-      function midpoint(texture, sx, sy) {
+      function referencePixels(texture, sx, sy, alpha) {
         ref.clearRect(0, 0, width, height);
-        ref.drawImage(texture, -margin - sx / 2, -margin - sy / 2);
+        ref.drawImage(texture, -margin - sx * alpha, -margin - sy * alpha);
         return ref.getImageData(crop.x, crop.y, crop.w, crop.h).data;
       }
       function generated(next, a, b, alpha) {
@@ -460,7 +464,7 @@ try {
         nextId += 2;
         const start = picture(texture, 0, 0);
         const finish = picture(texture, sx, sy);
-        const truth = midpoint(texture, sx, sy);
+        const truth = referencePixels(texture, sx, sy, 0.5);
         renderer.reset();
         renderer.remember(start, id);
         const mid = generated(finish, id, id + 1, 0.5);
@@ -474,9 +478,11 @@ try {
       for (const scale of [4, 16]) {
         const texture = makeTexture(scale);
         for (const [sx, sy] of [[-11,0],[-6,0],[4,0],[7,0],[12,0],[7,-5],[-9,6]]) {
-          cases.push({kind:scale === 4 ? "stress" : "realistic", stress:scale === 4,
+          cases.push({kind:scale === 4 ? "stress" : "realistic",
             scale, sx, sy, error:measure(texture, sx, sy)});
         }
+        const sx = 3.5, sy = -2.5;
+        cases.push({kind:"subpixel", scale, sx, sy, error:measure(texture, sx, sy)});
       }
       // Anime-style line art: straight strokes over a low-contrast pan.
       function makeLineTexture(lineWidth) {
@@ -507,72 +513,102 @@ try {
         for (const offset of [52, 133, 218]) {
           tex.fillRect(0, margin + crop.y + offset, texture.width, lineWidth);
         }
+        tex.strokeStyle = tex.fillStyle;
+        tex.lineWidth = lineWidth;
+        tex.beginPath();
+        tex.moveTo(margin + crop.x + 242, margin + crop.y + 149);
+        tex.lineTo(margin + crop.x + 286, margin + crop.y + 193);
+        tex.stroke();
         return texture;
       }
-      function lineMetrics(texture, sx, sy) {
-        const id = nextId;
-        nextId += 2;
-        const start = picture(texture, 0, 0);
-        const finish = picture(texture, sx, sy);
-        const truth = midpoint(texture, sx, sy);
-        renderer.reset();
-        renderer.remember(start, id);
-        const mid = generated(finish, id, id + 1, 0.5);
+      function strokeMetrics(truth, mid, dx, dy) {
         const ink = value => Math.max(0, 180 - value);
-        let centroid = 0, centroidCount = 0, maxMass = 0;
-        function profile(axis, center) {
+        let centroid = 0, measured = 0, missing = 0, maxMass = 0;
+        function profile(axis, center, start, end) {
           let truthSum = 0, truthWeight = 0, midSum = 0, midWeight = 0;
-          if (axis === "x") {
-            for (let y = 90; y < 130; y++) for (let x = center - 10; x <= center + 10; x++) {
+          const middle = Math.round(center);
+          for (let along = start; along < end; along++) {
+            for (let cross = middle - 10; cross <= middle + 10; cross++) {
+              const x = axis === "y" ? along : cross + (axis === "diagonal" ? along : 0);
+              const y = axis === "y" ? cross : along;
               const i = 4 * (y * crop.w + x);
               const t = ink(truth[i]), m = ink(mid[i]);
-              truthSum += x * t; truthWeight += t;
-              midSum += x * m; midWeight += m;
-            }
-          } else {
-            for (let x = 90; x < 130; x++) for (let y = center - 10; y <= center + 10; y++) {
-              const i = 4 * (y * crop.w + x);
-              const t = ink(truth[i]), m = ink(mid[i]);
-              truthSum += y * t; truthWeight += t;
-              midSum += y * m; midWeight += m;
+              truthSum += cross * t;
+              truthWeight += t;
+              midSum += cross * m;
+              midWeight += m;
             }
           }
-          if (truthWeight < 1 || midWeight < 1) return;
-          centroid += Math.abs(midSum / midWeight - truthSum / truthWeight);
-          centroidCount++;
+          if (truthWeight < 1) throw Error("Line-art reference is missing a stroke");
           maxMass = Math.max(maxMass, Math.abs(midWeight - truthWeight) / truthWeight);
+          if (midWeight < 1) { missing++; return; }
+          centroid += Math.abs(midSum / midWeight - truthSum / truthWeight);
+          measured++;
         }
-        for (const offset of [64, 170, 305, 410]) profile("x", offset - sx / 2);
-        for (const offset of [52, 133, 218]) profile("y", offset - sy / 2);
-        start.close(); finish.close();
-        return {centroid: centroid / Math.max(1, centroidCount), mass: maxMass, samples: centroidCount};
+        for (const offset of [64, 170, 305, 410]) profile("x", offset - dx, 90, 130);
+        for (const offset of [52, 133, 218]) profile("y", offset - dy, 90, 130);
+        profile("diagonal", 93 + dy - dx, 166, 180);
+        return {centroid:centroid / Math.max(1, measured), mass:maxMass, missing};
       }
       const lineArt = [];
+      const alphas = [1 / 3, 0.5, 2 / 3];
       for (const lineWidth of [2, 4, 6]) {
         const texture = makeLineTexture(lineWidth);
-        for (const [sx, sy] of [[2,1],[-4,3],[7,4],[12,0]]) {
-          lineArt.push({lineWidth, sx, sy, ...lineMetrics(texture, sx, sy)});
+        for (const [sx, sy] of [[2,1],[-4,3],[7,4],[12,0],[3.5,-2.5]]) {
+          const id = nextId;
+          nextId += 2;
+          const start = picture(texture, 0, 0);
+          const finish = picture(texture, sx, sy);
+          renderer.reset();
+          renderer.remember(start, id);
+          for (const alpha of alphas) {
+            const truth = referencePixels(texture, sx, sy, alpha);
+            const mid = generated(finish, id, id + 1, alpha);
+            lineArt.push({lineWidth, sx, sy, alpha, ...strokeMetrics(truth, mid, sx * alpha, sy * alpha)});
+          }
+          start.close(); finish.close();
         }
+        const truth = referencePixels(texture, 0, 0, 0);
+        const erased = strokeMetrics(truth, new Uint8ClampedArray(truth.length).fill(255), 0, 0);
+        if (erased.missing !== 8 || erased.mass !== 1) throw Error("Erased strokes escaped detection");
       }
       // Matched motion: a 9-texel shift on the old 256 grid is 135 output px at 4K.
       cases.push({kind:"matched", scale:60, sx:135, sy:0, error:measure(makeTexture(60), 135, 0)});
+      const backdrop = makeTexture(16);
+      const unmarked = picture(backdrop, 0, 0);
+      const marked = picture(backdrop, 5.25, -3.5, true);
+      const title = (start, finish, id) => {
+        renderer.reset();
+        renderer.remember(start, id);
+        const pixel = 4 * (88 * crop.w + 248);
+        return [1 / 3, 2 / 3].map(alpha => {
+          const image = generated(finish, id, id + 1, alpha);
+          return image[pixel] - image[pixel + 2];
+        });
+      };
+      const [appearsBefore, appearsAfter] = title(unmarked, marked, nextId);
+      const [disappearsBefore, disappearsAfter] = title(marked, unmarked, nextId + 2);
+      unmarked.close();
+      marked.close();
       const adapter = renderer.device.adapterInfo;
       renderer.destroy();
       const maxCentroid = Math.max(...lineArt.map(item => item.centroid));
       const maxMass = Math.max(...lineArt.map(item => item.mass));
-      return {cases, lineArt, maxCentroid, maxMass,
+      return {cases, lineArt, maxCentroid, maxMass, appearsBefore, appearsAfter, disappearsBefore, disappearsAfter,
         adapter:{vendor:adapter?.vendor, architecture:adapter?.architecture, fallback:adapter?.isFallbackAdapter}};
     })().catch(error => ({error:error.message ?? String(error)}))`, isolated.id, false, 180000);
     console.log(JSON.stringify(result));
     if (result.error) throw Error(result.error);
     if (adapterWarning) throw Error(adapterWarning);
-    const failed = result.cases.filter(item => !item.stress && item.error >= 2);
+    const failed = result.cases.filter(item => !Number.isFinite(item.error) || item.error >= 2);
     if (failed.length) throw Error("4K pan interpolation missed its error budget: " + JSON.stringify(failed));
-    const stressed = result.cases.filter(item => item.stress && item.error >= 2).length;
-    console.log(JSON.stringify({stressed, stressCases:result.cases.filter(item => item.stress).length,
-      lineArt:{maxCentroid:result.maxCentroid, maxMass:result.maxMass, cases:result.lineArt}}));
-    const lineFailed = result.lineArt.filter(item => item.centroid >= 4 || item.mass >= 1);
+    const lineFailed = result.lineArt.filter(item => item.missing || !Number.isFinite(item.centroid) ||
+      !Number.isFinite(item.mass) || item.centroid >= 1 || item.mass >= 0.35);
     if (lineFailed.length) throw Error("Line-art regression: " + JSON.stringify(lineFailed));
+    if (Math.abs(result.appearsBefore) > 8 || result.appearsAfter < 175 ||
+        result.disappearsBefore < 175 || Math.abs(result.disappearsAfter) > 8) {
+      throw Error("4K pan blending did not preserve the nearest title state");
+    }
   } else if (mode === "fsr-ui") {
     const edge = await run(`(async () => {
       const source = document.createElement("canvas"), target = document.createElement("canvas");
@@ -645,12 +681,50 @@ try {
       globalThis.testHelperStarts = 0;
       startSession = () => { testHelperStarts++; start(); };
     })()`, isolated.id);
+    const checkLocalRecovery = local && url.endsWith("?site");
+    if (checkLocalRecovery) {
+      await run(`(() => {
+        const create = FrameInterpolator.create.bind(FrameInterpolator);
+        globalThis.gpuInitAttempts = [];
+        FrameInterpolator.create = (...args) => {
+          gpuInitAttempts.push(performance.now());
+          if (gpuInitAttempts.length === 1) return Promise.reject(Error("Simulated transient WebGPU failure"));
+          return create(...args);
+        };
+      })()`, isolated.id);
+    }
     const popup = await setPopup(id, false, "2160p", true, false, 0, true);
     if (popup.enabled || !popup.frameGeneration) throw Error("Frame generation could not be enabled independently");
+    if (checkLocalRecovery) {
+      await waitForState("GPU error did not leave the original visible", `gpuInitAttempts.length === 1 &&
+        generationError === "Simulated transient WebGPU failure" && overlay.hidden && !video.paused`);
+    }
     await waitForState("No standalone generated frames", `stats.generated >= 10 && !overlay.hidden &&
       !comparison.hidden && processedLabel.textContent === "Frame generation" &&
       canvas.width === video.videoWidth && canvas.height === video.videoHeight &&
       generatedCanvas.width === canvas.width && generatedCanvas.height === canvas.height`);
+    if (checkLocalRecovery) {
+      const retried = await run(`gpuInitAttempts.length === 2 && gpuInitAttempts[1] - gpuInitAttempts[0] >= 2000`, isolated.id);
+      if (!retried) throw Error("GPU initialization did not retry with backoff");
+      await run(`(() => {
+        const player = document.querySelector("#player");
+        globalThis.originalPlayerStyle = player.style.cssText;
+        Object.assign(player.style, {transform:"translate(13px, 7px) scale(0.75, 0.85)", transformOrigin:"top left",
+          border:"6px solid black", padding:"9px"});
+      })()`, isolated.id);
+      try {
+        await waitForState("Processed picture drifted in the scaled player", `(() => {
+          const source = video.getBoundingClientRect();
+          const aligned = node => {
+            const bounds = node.getBoundingClientRect();
+            return ["left", "top", "right", "bottom"].every(edge => Math.abs(source[edge] - bounds[edge]) < 1);
+          };
+          return !overlay.hidden && aligned(overlay) && aligned(debugHud);
+        })()`);
+      } finally {
+        await run('document.querySelector("#player").style.cssText = originalPlayerStyle', isolated.id);
+      }
+    }
     await run("clearStats()", isolated.id);
     await delay(5000);
     const playback = await run(`({...debugSnapshot(), helperStarts:testHelperStarts, muted:video.muted})`, isolated.id);
@@ -686,6 +760,12 @@ try {
         lastShown?.interframe && stats.generated >= 10 && canvas.height === 2160`, 190);
       if (!await run("framegenInputChecks > 0 && !framegenInputMismatch", isolated.id)) throw Error("DLSS frame generation requires two upscaled inputs");
       await delay(1500);
+      // Native warmup can finish near the end of the short looped fixture.
+      if (local && await run("video.duration - video.currentTime < 7", isolated.id)) {
+        await run("video.currentTime = 1", isolated.id);
+        await waitForState("Combined playback did not resume after seek", `!video.seeking &&
+          lastShown?.interframe && lastShown.media < 6 && !generatedCanvas.hidden`);
+      }
       await run("clearStats()", isolated.id);
       await delay(5000);
       const combined = await run("debugSnapshot()", isolated.id);
