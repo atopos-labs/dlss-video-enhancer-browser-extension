@@ -7,40 +7,113 @@
 </head>
 <body>
   <header>
-    <img src="icons/frame-48.png" srcset="icons/frame-128.png 2x" width="42" height="42" alt="">
+    <img src="icons/frame.svg" width="32" height="32" alt="">
     <h1>DLSS Video Enhancer</h1>
   </header>
+
+  <details id="debug">
+    <summary aria-label="Playback stats" title="Playback stats">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>
+      <svg class="close" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>
+    </summary>
+    <section aria-labelledby="stats-title">
+      <div class="bar">
+        <h2 id="stats-title">Playback stats</h2>
+        <button id="copy-debug" type="button" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2"/></svg>
+          Copy JSON
+        </button>
+      </div>
+      <span id="copy-status" role="status"></span>
+      <div class="stats-body">
+        <dl id="metrics" hidden>
+          <dt>Source</dt><dd id="source-size"></dd>
+          <dt>Displayed picture</dt><dd id="shown-size"></dd>
+          <dt>Source FPS</dt><dd id="source-rate"></dd>
+          <dt>Displayed FPS</dt><dd id="shown-rate"></dd>
+          <dt>Picture lag</dt><dd id="lag"></dd>
+          <dt>Browser drops</dt><dd id="dropped"></dd>
+          <dt>Fallbacks</dt><dd id="fallbacks"></dd>
+        </dl>
+        <details id="technical">
+          <summary>Technical report</summary>
+          <pre id="debug-report" tabindex="0" aria-label="DLSS debug stats">Reading playback stats…</pre>
+        </details>
+      </div>
+    </section>
+  </details>
+
   <main>
-    <section aria-label="Playback modes" class="modes">
-      <label><span><strong>Video upscaling</strong><small id="upscaler-description">NVIDIA DLSS · RTX helper</small></span>
-        <input type="checkbox" id="enable" disabled></label>
-      <label>Upscaler <select id="upscaler" disabled>
-        <option value="dlss">NVIDIA DLSS</option><option value="fsr">AMD FSR 1</option>
-      </select></label>
-      <label><span><strong>Frame generation</strong><small>Target 60 FPS on video below 30 FPS</small></span>
-        <input type="checkbox" id="frame-generation" disabled></label>
-    </section>
-    <section aria-labelledby="picture-heading">
-      <h2 id="picture-heading">Picture settings</h2>
-      <label>Output resolution <select id="output" disabled></select></label>
-      <label title="Sharpens edges after DLSS">Detail boost <select id="detail" disabled>
-        <option value="0">Off</option><option value="1">Standard</option><option value="2">Strong</option>
-      </select></label>
-      <label>Compare with original <input type="checkbox" id="compare" disabled></label>
-      <label><span>Temporal DLSS <em>(experimental)</em></span><input type="checkbox" id="temporal" disabled></label>
-    </section>
-    <div class="readout" aria-label="Playback status">
+    <section class="monitor" aria-label="Playback status">
+      <canvas id="ribbon" width="708" height="244" aria-hidden="true"></canvas>
+      <div id="state">Checking video</div>
+      <div class="readings">
+        <strong id="resolution">—</strong>
+        <span id="fps-group" hidden><b id="fps"></b> FPS</span>
+      </div>
       <p id="status" role="status">Checking playback…</p>
       <p id="timing" hidden></p>
-      <p id="generation-status" hidden></p>
-      <p id="history" hidden></p>
+    </section>
+
+    <div id="controls">
+      <section class="scaling" aria-label="Video upscaling">
+        <label class="row">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4H5a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-5M14 4h6v6m0-6-10 10"/></svg>
+          <span>Video upscaling</span>
+          <input type="checkbox" id="enable" role="switch" disabled>
+        </label>
+        <div class="options">
+          <label>Upscaler
+            <select id="upscaler" aria-describedby="upscaler-version" disabled>
+              <option value="dlss">NVIDIA DLSS</option>
+              <option value="fsr">AMD FSR 1.0</option>
+            </select>
+          </label>
+          <label>Resolution
+            <select id="output" disabled></select>
+          </label>
+        </div>
+        <small id="upscaler-version"></small>
+      </section>
+      <label class="row">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="5" width="12" height="14" rx="2"/><path d="M6 7v10M3 9v6"/></svg>
+        <span>Frame generation<small id="generation-status">Target 60 FPS on video below 30 FPS</small></span>
+        <input type="checkbox" id="frame-generation" role="switch" disabled>
+      </label>
+      <label class="row">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v20M8 5H4a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h4m8-14h4a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1h-4M16 9l4-4m-4 9 5-5m-5 10 5-5"/></svg>
+        <span>Compare with original</span>
+        <input type="checkbox" id="compare" role="switch" disabled>
+      </label>
+      <button class="row" id="open-tuning" aria-controls="tuning" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></svg>
+        <span>DLSS settings</span>
+        <svg class="arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </button>
     </div>
-    <details id="debug">
-      <summary>Debug stats</summary>
-      <pre id="debug-report" tabindex="0" aria-label="DLSS debug stats"></pre>
-      <button id="copy-debug" type="button" disabled>Copy stats as JSON</button>
-      <span id="copy-status" role="status"></span>
-    </details>
+
+    <section id="tuning" aria-label="DLSS settings" hidden>
+      <button type="button" id="back" aria-label="Back to playback controls">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12H4m7-7-7 7 7 7"/></svg>
+        DLSS settings
+      </button>
+      <label class="row">
+        <span>Prefer DLSS 4.5<small>Request preset M or L based on scaling.</small></span>
+        <input type="checkbox" id="dlss45" role="switch" disabled>
+      </label>
+      <label class="row">
+        <span>Detail boost<small>Sharpen fine edges.</small></span>
+        <select id="detail" disabled>
+          <option value="0">Off</option><option value="3">Adaptive</option>
+          <option value="1">Standard</option><option value="2">Strong</option>
+        </select>
+      </label>
+      <label class="row">
+        <span>Temporal DLSS<small>Experimental. Uses previous frames to improve detail in motion.</small></span>
+        <input type="checkbox" id="temporal" role="switch" disabled>
+      </label>
+      <p id="history" hidden></p>
+    </section>
   </main>
   <script src="format.js"></script>
   <script src="debug.js"></script>

@@ -33,6 +33,7 @@ for (const filename of ["format.js", "stream-decoder.js", "player.js"]) {
   vm.runInContext(await readFile(file, "utf8"), context, { filename: file.pathname });
 }
 
+vm.runInContext("const productionPresent = present", context);
 // Replay a 23.976 FPS source against a 60 Hz compositor with reproducible
 // arrival jitter. Only the canvas draw is replaced; scheduling is production code.
 const replay = bursts => vm.runInContext(`(() => {
@@ -208,27 +209,25 @@ const cadence = vm.runInContext(`(() => {
   generatedMedia = nextGenerationTick = undefined;
   lastShown = {id:0, media:0, wall:0};
   presentationQueue.length = 0;
-  const draws = [];
-  generationRenderer = {draw: (next, previousId, nextId, alpha) => {
+  present = productionPresent;
+  overlay.classList = {contains() { return false; }};
+  display.drawImage = () => {};
+  video.paused = false;
+  video.videoWidth = inputWidth = canvas.width = 1280;
+  video.videoHeight = inputHeight = canvas.height = 720;
+  const draws = [], presentations = [];
+  generationRenderer = {remember(frame, id) { presentations.push(id); }, draw: (next, previousId, nextId, alpha) => {
     draws.push({previousId, nextId, alpha});
     return true;
   }};
   for (let id = 1; id <= 72; id++) {
-    presentationQueue.push({job:{id, mediaTime:id * generationInterval / 1000},
-      result:{decodedFrame:{close() {}}}});
+    presentationQueue.push({job:{id, generation, still:false, started:0, mediaTime:id * generationInterval / 1000},
+      result:{decodedFrame:{displayWidth:1280, displayHeight:720, close() {}}}});
   }
-  const presentations = [];
-  let clock = 0;
-  present = job => {
-    lastShown = {id:job.id, media:job.mediaTime, wall:clock};
-    generatedMedia = undefined;
-    presentations.push({id:job.id, media:job.mediaTime, wall:clock});
-  };
   const samples = [];
   let previous = 0;
   for (let tick = 1; tick <= 175; tick++) {
     const now = tick * generationPeriod;
-    clock = now;
     video.currentTime = (now + playoutDelay() + 4) / 1000;
     const before = {draws:draws.length, presentations:presentations.length};
     presentInterpolationTick(now);
@@ -248,11 +247,54 @@ const cadence = vm.runInContext(`(() => {
 })()`, context);
 assert.equal(cadence.repeats, 0, "Generated output repeated a picture: " + JSON.stringify(cadence));
 assert.equal(cadence.negative, 0, "Generated output went backwards: " + JSON.stringify(cadence));
-// 23.976 -> 60 with only the two bracketing endpoints advances by a whole
-// interval over two or three refreshes, so 20.85 / 13.90 ms is the expected
-// 1.5 ratio. A future three-endpoint clock should bring this closer to 1.0.
-assert.ok(cadence.ratio <= 1.6, "23.976 -> 60 cadence exceeded the known 2:3 pulldown ratio: " +
+assert.ok(cadence.ratio <= 1.08, "23.976 -> 60 cadence varied across frame boundaries: " +
   JSON.stringify({min:cadence.min, max:cadence.max, ratio:cadence.ratio}));
+for (const {draw, media} of cadence.samples) {
+  if (!draw) continue;
+  assert.equal(draw.nextId, draw.previousId + 1);
+  assert.ok(draw.alpha > 0 && draw.alpha < 1);
+  assert.ok(Math.abs((draw.previousId + draw.alpha) * 1001 / 24000 - media) < 1e-6);
+}
+
+const discontinuities = vm.runInContext(`(() => {
+  const before = generatedMedia ?? lastShown.media;
+  presentInterpolationTick(176 * generationPeriod);
+  const held = before === (generatedMedia ?? lastShown.media);
+  const cadence = generationInterval;
+  generationRenderer.reset = () => {};
+  overlay.hidden = true;
+  reset({type:"seeking"});
+  reset({type:"seeked"});
+  const fresh = generationInterval === cadence && !lastShown && !presentationQueue.length &&
+    generatedMedia === undefined && generatedClock === undefined && nextGenerationTick === undefined;
+  captureGenerationFrame = () => {};
+  for (let n = 0; n <= 6; n++) frame(0, {mediaTime:n / 60, presentedFrames:50+n});
+  const bypassed = generationInterval === 0;
+  reset({type:"loadstart"});
+  return [held, fresh, bypassed, generationInterval === undefined];
+})()`, context);
+assert.deepEqual(Array.from(discontinuities), [true, true, true, true],
+  "A stall must hold the last image and a seek must discard pictures and recheck cadence");
+const burstDelay = vm.runInContext(`(() => {
+  enabled = true;
+  output = "2160p";
+  slowSource = true;
+  session = {streaming:true};
+  generationInterval = 1000 / 24;
+  clearPresentationQueue();
+  updateStreamDelay(170);
+  const single = streamDelay;
+  updateStreamDelay(172);
+  const pair = streamDelay;
+  for (let i = 0; i < 32; i++) updateStreamDelay(180);
+  const peak = streamDelay;
+  for (let i = 0; i < 128; i++) updateStreamDelay(65);
+  return [single, pair, peak, streamDelay];
+})()`, context);
+assert.equal(burstDelay[0], 95, "One late frame should not increase lag");
+assert.ok(burstDelay[1] > burstDelay[0], "Repeated lateness should adapt before eight samples");
+assert.equal(burstDelay[2], 135, "Burst handling must respect the film delay limit");
+assert.ok(burstDelay[3] < burstDelay[2], "The delay should shrink again on a healthy stream");
 const {steps: cadenceSteps, samples: cadenceSamples, ...cadenceSummary} = cadence;
 console.log(JSON.stringify({ordinary: result, bursts: burstResult,
   cadence: {...cadenceSummary, samples: cadenceSamples.slice(0, 8)}}, null, 2));

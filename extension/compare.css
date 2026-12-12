@@ -54,15 +54,15 @@
 .dlss-compare-label {
   position: absolute;
   top: 12px;
-  border-radius: 3px;
-  padding: 3px 7px;
+  border-radius: 7px;
+  padding: 5px 9px;
   color: #fff;
-  background: #141c24e6;
+  background: #161618ed;
   font: 600 12px/1.4 system-ui, sans-serif;
 }
 
 .dlss-compare-label:first-child { left: 12px; }
-.dlss-compare-label:nth-child(2) { right: 84px; }
+.dlss-compare-label:nth-child(2) { right: 90px; }
 
 .dlss-debug-hud {
   position: absolute;
@@ -86,17 +86,19 @@
   box-sizing: border-box;
   pointer-events: auto;
   color: #f5f7f8;
-  background: #10171cf2;
-  border: 1px solid #ffffff45;
-  border-radius: 5px;
+  background: #151517f2;
+  border: 1px solid #ffffff2e;
+  border-radius: 9px;
 }
 
 .dlss-active-badge {
   top: 12px;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 4px 8px;
+  gap: 6px;
+  padding: 5px 9px;
+  text-shadow: none;
+  transition: border-color .15s, background-color .15s;
   font: 700 12px/1.25 system-ui, sans-serif;
   cursor: pointer;
 }
@@ -106,19 +108,20 @@
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: #98dc40;
+  background: #ff803f;
 }
 
 .dlss-active-badge:focus-visible, .dlss-debug-panel:focus-visible {
-  outline: 2px solid #98dc40;
+  outline: 2px solid #ff803f;
 }
 
 .dlss-debug-panel {
-  top: 42px;
+  top: 46px;
   max-width: calc(100% - 24px);
   max-height: calc(100% - 96px);
   margin: 0;
-  padding: 10px 12px;
+  padding: 13px 15px;
+  scrollbar-width: thin;
   overflow: auto;
   overscroll-behavior: contain;
   white-space: pre;
@@ -139,20 +142,20 @@
   box-sizing: border-box;
   width: 44px;
   height: 44px;
-  border: 2px solid #fff;
+  border: 2px solid #ffffffef;
   border-radius: 50%;
-  color: #fff;
-  background: #202e3b;
+  color: #171416;
+  background: #ff803f;
   box-shadow: 0 2px 8px #081017a6;
   cursor: ew-resize;
   pointer-events: auto;
   touch-action: none;
   user-select: none;
-  font: 600 18px/1 system-ui, sans-serif;
+  font: 750 20px/1 system-ui, sans-serif;
 }
 
 .dlss-compare-handle:focus-visible {
-  outline: 3px solid #8addff;
+  outline: 3px solid #ff803f;
   outline-offset: 3px;
 }
 
@@ -162,12 +165,35 @@
   top: 12px;
   left: 50%;
   transform: translateX(-50%);
-  border: 1px solid #fff8;
-  border-radius: 4px;
-  background: #141c24e6;
+  border: 1px solid #ffffff42;
+  border-radius: 8px;
+  background: #161618ed;
   color: #fff;
   padding: 5px 9px;
   font: 600 12px/1.4 system-ui, sans-serif;
   cursor: pointer;
   pointer-events: auto;
+}
+
+.dlss-compare-zoom:hover, .dlss-active-badge:hover, .dlss-active-badge[aria-expanded="true"] {
+  background: #242427;
+  border-color: #ff803f;
+}
+
+.dlss-compare-zoom:focus-visible {
+  outline: 2px solid #ff803f;
+  outline-offset: 2px;
+}
+
+.dlss-compare-handle:hover, .dlss-compare-handle:active {
+  background: #ff995e;
+}
+
+.dlss-compare { container-type: inline-size; }
+@container (max-width: 420px) {
+  .dlss-compare-label:nth-child(2) { top: 47px; right: 12px; }
+}
+@container (max-width: 245px) {
+  .dlss-compare-label { display: none; }
+  .dlss-compare-zoom { left: 12px; transform: none; }
 }

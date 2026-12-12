@@ -3,6 +3,9 @@ function supportedInput(width, height) {
   return sourceHeights.has(height) && Number.isInteger(width) && width <= 2560 &&
     width % 2 === 0 && Math.abs(width * 9 - height * 16) <= 18;
 }
+// Build references, independent of the preset selected by the NVIDIA driver.
+const dlssSdkVersion = "310.9.16";
+const fsrReferenceVersion = "1.20210629";
 const defaultOutput = "2160p";
 const autoOutput = "auto";
 const outputProfiles = new Map([
@@ -13,6 +16,7 @@ const outputProfiles = new Map([
 ]);
 
 function detailLevel(value) {
+  if (value === 3) return 3;
   if (value === 2) return 2;
   return value === true || value === 1 ? 1 : 0;
 }

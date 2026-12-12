@@ -198,6 +198,7 @@ function upscalerName() { return upscaler === "fsr" ? "FSR 1" : "DLSS"; }
 function activeStatus() { return !enabled ? generationActiveStatus : fsrEnabled() ? fsrActiveStatus : dlssActiveStatus; }
 let compare = false;
 let temporal = false;
+let dlss45 = false;
 let generationEnabled = false;
 let generationRenderer;
 let generationInit;
@@ -301,6 +302,7 @@ function metrics() {
     waitingForTiming: status === timingFallbackStatus || keepOriginal, keepOriginal, streaming: session?.streaming === true,
     interframe: lastShown?.interframe === true, streamFailure,
     temporal, temporalSupported: session?.temporal, shownHistory: lastShown?.history,
+    dlss45, dlss45Supported: session?.dlss45, presetHint: lastShown?.presetHint,
     detailBoost, maxDetailLevel: session?.maxDetailLevel, shownDetail: lastShown?.detail || 0,
     historyFrames: stats.historyFrames, historyResets: stats.historyResets,
     helperDrops: stats.helperDrops, gpuBusyDrops: stats.gpuBusyDrops, supersededDrops: stats.supersededDrops,
@@ -369,13 +371,14 @@ function displayedFrameExpired(now, grace = 0) {
   // New frames keep their normal admission deadline.
   const holdLag = streamFrameAgeLimit() + (slowSource ? 42 : 17) + grace;
   const holdLimit = film4k() ? Math.min(holdLag, max4kFilmHoldAge + generationLookahead()) : holdLag;
+  const visibleMedia = generatedMedia ?? lastShown?.media;
   if (lastShown && !lastShown.still && previousSourceFrame) {
     // During a source stall the wall clock advances even though YouTube has no
     // newer picture to reveal. Expire the canvas against actual source frames.
-    return (previousSourceFrame.mediaTime - lastShown.media) * 1000 > holdLimit;
+    return (previousSourceFrame.mediaTime - visibleMedia) * 1000 > holdLimit;
   }
   return lastShown && ((!lastShown.still && now - lastShown.wall > maxPictureGap + grace) ||
-    (video.currentTime - lastShown.media) * 1000 > holdLimit);
+    (video.currentTime - visibleMedia) * 1000 > holdLimit);
 }
 
 function hasFreshWork(now) {
@@ -468,7 +471,9 @@ function reset(event) {
   if (event?.type === "play") setZoom(false);
   clearPresentationQueue();
   sourceIntervals.length = 0;
-  generationInterval = undefined;
+  // Reuse only the cadence estimate across a seek. The new position still
+  // needs two fresh pictures, and six new samples confirm or replace the rate.
+  if (event?.type !== "seeking" && event?.type !== "seeked") generationInterval = undefined;
   previousSourceFrame = undefined;
   if (session?.decoder) {
     for (const id of session.decoder.close()) {
@@ -519,7 +524,8 @@ function startSession() {
   control.onDisconnect.addListener(() => {
     if (session === current) fail("Helper connection closed. Showing the original.");
   });
-  control.onMessage.addListener(({ ticket, error, inFlightLimit, streamingInFlightLimit, avc, avcInter, temporal, detail, strongDetail, variableInput }) => {
+  control.onMessage.addListener(({ ticket, error, inFlightLimit, streamingInFlightLimit, avc, avcInter,
+      temporal, detail, strongDetail, adaptiveDetail, dlss45: supports45, variableInput }) => {
     if (session !== current) return;
     if (error) { fail(error); return; }
     if (current.frame || typeof ticket !== "string") return;
@@ -528,7 +534,8 @@ function startSession() {
     current.interframe = avcInter === true;
     current.supportsInterframe = current.interframe;
     current.temporal = temporal === true;
-    current.maxDetailLevel = strongDetail === true ? 2 : detail === true ? 1 : 0;
+    current.dlss45 = supports45 === true;
+    current.maxDetailLevel = adaptiveDetail === true ? 3 : strongDetail === true ? 2 : detail === true ? 1 : 0;
     const limit = current.streaming ? streamingInFlightLimit ?? inFlightLimit : inFlightLimit;
     current.inFlightLimit = Math.max(1, Math.min(6, Number(limit) || 1));
     const frame = document.createElement("iframe");
@@ -743,6 +750,7 @@ function resetInterpolation() {
   generationRenderer?.reset();
   generatedCanvas.hidden = true;
   generatedMedia = undefined;
+  generatedClock = undefined;
   nextGenerationTick = undefined;
 }
 
@@ -792,9 +800,18 @@ function prepareInterpolation() {
 
 function updateStreamDelay(lag) {
   if (lag < -20 || lag > 250) return;
+  // Two consecutive late arrivals can starve interpolation before the next
+  // percentile update. Add a small cushion, bounded by the film lag budget.
+  const burst = film4k() && generationLookahead() && lag > streamDelay + generationPeriod &&
+    arrivalLags.at(-1) > streamDelay + generationPeriod;
   arrivalLags.push(lag);
   if (arrivalLags.length > 32) arrivalLags.shift();
-  if (++delaySamples % 8 || arrivalLags.length < 8) return;
+  delaySamples++;
+  if (burst) {
+    streamDelay = Math.min(max4kFilmStreamDelay, streamDelay + 4);
+    return;
+  }
+  if (delaySamples % 8 || arrivalLags.length < 8) return;
   const sorted = [...arrivalLags].sort((a, b) => a - b);
   const is4k = output === "2160p";
   const limit = film4k() ? max4kFilmStreamDelay : is4k ? max4kStreamDelay : slowSource ? slowStreamDelayLimit : initialStreamDelay;
@@ -822,31 +839,39 @@ function presentInterpolationTick(now) {
   const missed = Math.max(0, Math.floor((now - nextGenerationTick) / generationPeriod));
   nextGenerationTick += (missed + 1) * generationPeriod;
 
-  const previous = lastShown;
-  // Put each source picture on the closest output slot. Otherwise a synthetic
-  // picture can land just before its near-identical endpoint on the next tick.
-  presentQueuedFrame(now, false, generationPeriod / 2);
-  const next = presentationQueue[0];
-  if (lastShown !== previous || !next?.result.decodedFrame || overlay.hidden || keepOriginal) return;
-  const span = next.job.mediaTime - previous.media;
-  if (span <= 0 || span * 1000 > generationInterval * 1.5) return;
   const clock = video.currentTime;
-  if (generatedMedia !== undefined && clock <= generatedClock) return;
-  const remaining = displayDeadline(next.job, now, clock) - now;
-  const slots = Math.round(remaining / generationPeriod);
-  if (slots < 1 || remaining > span * 1000 + generationPeriod / 2) return;
+  if (clock <= generatedClock) return;
+  const previous = lastShown;
+  // Keep a continuous 60 Hz timeline across input frame boundaries. Slew
+  // toward the audio clock without copying its refresh-to-refresh jitter.
   const from = generatedMedia ?? previous.media;
-  const media = from + (next.job.mediaTime - from) / (slots + 1);
+  const due = clock - playoutDelay() / 1000;
+  const projected = from + (missed + 1) * generationPeriod / 1000;
+  const drift = due - projected;
+  const correction = Math.abs(drift) < 0.004 ? 0 : Math.sign(drift) * 0.0004;
+  const media = Math.abs(drift) > 1.5 * generationPeriod / 1000 ? due : projected + correction;
+  if (media <= from) return;
+  presentQueuedFrame(now, false, media);
+  if (lastShown !== previous || overlay.hidden || keepOriginal) return;
   try {
-    if (!generationRenderer.draw(next.result.decodedFrame, previous.id, next.job.id, (media - previous.media) / span)) return;
-    generatedMedia = media;
-    generatedClock = clock;
-    generatedCanvas.hidden = false;
+    if (!drawInterpolated(previous.id, previous.media, media, clock)) return;
     stats.generated++;
     recordOutputFrame(now, media);
   } catch (error) {
     interpolationFailed(error.message);
   }
+}
+
+function drawInterpolated(id, start, media, clock) {
+  const next = presentationQueue[0];
+  if (!next?.result.decodedFrame || media <= start + 0.0004 || media >= next.job.mediaTime) return false;
+  const span = next.job.mediaTime - start;
+  if (span * 1000 > generationInterval * 1.5) return false;
+  if (!generationRenderer.draw(next.result.decodedFrame, id, next.job.id, (media - start) / span)) return false;
+  generatedMedia = media;
+  generatedClock = clock;
+  generatedCanvas.hidden = false;
+  return true;
 }
 
 function recordOutputFrame(now, media) {
@@ -855,7 +880,7 @@ function recordOutputFrame(now, media) {
   record(stats.outputLag, (video.currentTime - media) * 1000);
 }
 
-function presentQueuedFrame(now, urgent = false, lead = 0) {
+function presentQueuedFrame(now, urgent = false, targetMedia) {
   if (!video) return;
   const clock = video.currentTime;
   const oldest = clock - streamFrameAgeLimit() / 1000;
@@ -885,10 +910,10 @@ function presentQueuedFrame(now, urgent = false, lead = 0) {
     }
     if (now - lastShown.wall < presentationSlack) return;
   }
-  if (now + lead < deadline && !urgent) return;
+  if (!urgent && (targetMedia === undefined ? now < deadline : pts > targetMedia + 0.0004)) return;
   presentationQueue.shift();
   try {
-    present(next.job, next.result, true);
+    present(next.job, next.result, true, targetMedia);
     if (lastShown?.id === next.job.id) filmDeadline = paceFilm ? deadline : undefined;
   } finally {
     closeFrame(next.job, next.result);
@@ -905,7 +930,7 @@ function displayDeadline(job, now, clock) {
 }
 
 function present(job, { pixels, compressed = false, decodedFrame, surface, nativeMs, queueMs = 0, wireBytes, bridgeStart, bridgeEnd, error,
-    history, reference, qp, asyncNvenc, detail = 0, received = performance.now() }, buffered = false) {
+    history, reference, qp, asyncNvenc, presetHint, detail = 0, received = performance.now() }, buffered = false, targetMedia) {
   if (job.generation !== generation) return;
   if (lastShown && (job.id <= lastShown.id || job.mediaTime <= lastShown.media ||
       (generatedMedia !== undefined && job.mediaTime <= generatedMedia))) {
@@ -974,15 +999,26 @@ function present(job, { pixels, compressed = false, decodedFrame, surface, nativ
     try {
       if (compare) originalDisplay.drawImage(job.original ?? processed, 0, 0, inputWidth, inputHeight);
       fsrCanvas.hidden = !surface;
-      if (!surface) display.drawImage(processed, 0, 0);
-      generatedCanvas.hidden = true;
-      generatedMedia = undefined;
+      let interpolated = false;
       if (buffered && decodedFrame && generationLookahead()) {
-        try { generationRenderer.remember(decodedFrame, job.id); }
+        try {
+          generationRenderer.remember(decodedFrame, job.id);
+          // A refresh can fall just beyond this endpoint. Sample the next
+          // pair directly, instead of forcing the endpoint onto the screen.
+          if (targetMedia !== undefined) {
+            interpolated = drawInterpolated(job.id, job.mediaTime, targetMedia, video.currentTime);
+          }
+        }
         catch (error) {
           interpolationFailed(error.message);
           if (!enabled) return;
         }
+      }
+      if (!interpolated) {
+        if (!surface) display.drawImage(processed, 0, 0);
+        generatedCanvas.hidden = true;
+        generatedMedia = undefined;
+        generatedClock = video.currentTime;
       }
     }
     finally { if (!decodedFrame && !surface) processed.close(); }
@@ -1006,9 +1042,10 @@ function present(job, { pixels, compressed = false, decodedFrame, surface, nativ
     updateBadge(true);
   }
   if (compare && lastShown?.detail !== detail) {
-    processedLabel.textContent = !enabled ? "Frame generation" : detail === 2 ? "DLSS + Strong Detail" : detail === 1 ? "DLSS + Detail" : upscalerName();
+    processedLabel.textContent = !enabled ? "Frame generation" : detail === 3 ? "DLSS + Adaptive" :
+      detail === 2 ? "DLSS + Strong Detail" : detail === 1 ? "DLSS + Detail" : upscalerName();
   }
-  lastShown = { id: job.id, wall: performance.now(), media: job.mediaTime, still: job.still, history, detail, qp, asyncNvenc,
+  lastShown = { id: job.id, wall: performance.now(), media: job.mediaTime, still: job.still, history, detail, qp, asyncNvenc, presetHint,
     interframe: reference !== undefined };
   zoom.hidden = !job.still;
   if (!job.still && overlay.classList.contains("dlss-zoom")) setZoom(false);
@@ -1016,7 +1053,7 @@ function present(job, { pixels, compressed = false, decodedFrame, surface, nativ
   if (history === "reused") stats.historyFrames++;
   if (history === "reset") stats.historyResets++;
   if (!job.still) {
-    if (generationEnabled) recordOutputFrame(lastShown.wall, job.mediaTime);
+    if (generationEnabled) recordOutputFrame(lastShown.wall, generatedMedia ?? job.mediaTime);
     else trimPresentationTimes(lastShown.wall);
     stats.presentationTimes.push(lastShown.wall);
     if (stats.lastPresentation !== undefined) record(stats.presentationGaps, lastShown.wall - stats.lastPresentation);
@@ -1047,7 +1084,7 @@ function frame(now, meta) {
         slowSource = summary(sourceIntervals).median >= 32;
       }
       if (generationEnabled && sourceIntervals.length >= 6 &&
-          (generationInterval === undefined || meta.presentedFrames % 12 === 0)) {
+          (generationInterval === undefined || sourceIntervals.length === 6 || meta.presentedFrames % 12 === 0)) {
         const cadence = summary(sourceIntervals).median;
         const interval = cadence > 1000 / 30 + 0.01 ? cadence : 0;
         if (!interval && generationInterval) {
@@ -1364,7 +1401,10 @@ async function capture(meta, still) {
     const payload = { id: job.id, pixels, still, width:inputWidth, height:inputHeight, layout: source.format.toLowerCase(),
       matrix: matrix === "smpte170m" || matrix === "bt470bg" ? "601" : "709",
       range: fullRange ? "full" : "limited", output };
-    if (detailBoost && current.maxDetailLevel) payload.detail = Math.min(detailBoost, current.maxDetailLevel);
+    if (dlss45 && current.dlss45) payload.dlss45 = true;
+    if (detailBoost && current.maxDetailLevel && (detailBoost !== 3 || current.maxDetailLevel >= 3)) {
+      payload.detail = Math.min(detailBoost, current.maxDetailLevel);
+    }
     if (temporal && current.temporal) {
       payload.history = { generation: historyGeneration, time: Math.max(0, Math.round(job.mediaTime * 1000000)) };
     }
@@ -1705,13 +1745,18 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (changes.output) setOutput(changes.output.newValue);
   if (changes.compare) setCompare(changes.compare.newValue === true);
   if (changes.temporal) setTemporal(changes.temporal.newValue === true);
+  if (changes.dlss45) {
+    dlss45 = changes.dlss45.newValue === true;
+    if (enabled && !fsrEnabled()) { reset(); clearStats(); }
+  }
   if (changes.detailBoost) setDetail(detailLevel(changes.detailBoost.newValue));
   if (changes.frameGeneration) setFrameGeneration(changes.frameGeneration.newValue === true);
   if (changes.enabled || changes.upscaler) setEnabled(changes.enabled ? changes.enabled.newValue === true : enabled,
     changes.upscaler ? changes.upscaler.newValue === "fsr" ? "fsr" : "dlss" : upscaler);
 });
 chrome.storage.local.get({ enabled: false, output: defaultOutput, compare: false, temporal: false, detailBoost: false,
-  frameGeneration: false, upscaler: "dlss" }).then(settings => {
+  dlss45: false, frameGeneration: false, upscaler: "dlss" }).then(settings => {
+  dlss45 = settings.dlss45 === true;
   setOutput(settings.output);
   setCompare(settings.compare === true);
   setTemporal(settings.temporal === true);

@@ -13,8 +13,8 @@ const chrome = process.env.DLSS_CHROME ?? "C:/Program Files/Google/Chrome/Applic
 const monitorTest = mode === "monitor";
 const position = process.env.DLSS_TEST_POSITION;
 if (monitorTest && !/^-?\d+,-?\d+$/.test(position ?? "")) throw Error("Set DLSS_TEST_POSITION to x,y on the 4K display");
-const profile = resolve(".test", mode === "generation-source" ? "chrome-generation-sites" :
-  ["generation-proof", "generation-proof-4k", "stream-ui"].includes(mode) ? "chrome-" + mode : "chrome-pipe");
+const profile = resolve(".test", mode === "popup-ui" ? "chrome-popup-ui" : mode === "generation-source" ? "chrome-generation-sites" :
+  ["generation-proof", "generation-proof-4k", "generation-proof-720p", "generation-loop", "stream-ui"].includes(mode) ? "chrome-" + mode : "chrome-pipe");
 const browser = spawn(chrome, [
   ...(monitorTest ? ["--window-position=" + position, "--window-size=1200,800"] : ["--headless=new"]),
   "--mute-audio", "--remote-debugging-pipe", "--enable-unsafe-extension-debugging",
@@ -25,6 +25,7 @@ const local = url.startsWith("http://127.0.0.1:18765/");
 const embeddedFixture = local && url.endsWith("?site-embed");
 const fixtures = [];
 const requestedDetail = Number(process.env.DLSS_TEST_DETAIL ?? 0);
+const prefer45 = process.env.DLSS_TEST_MODEL === "4.5";
 
 let messageId = 0;
 let buffer = "";
@@ -130,13 +131,15 @@ async function setPopup(extensionId, checked, output, compare, temporal, detail,
       const comparison = document.querySelector("#compare:enabled");
       const history = document.querySelector("#temporal");
       const detailControl = document.querySelector("#detail");
+      const model = document.querySelector("#dlss45");
       const backend = ${JSON.stringify(backend)};
       const upscaler = document.querySelector("#upscaler:enabled");
       if (backend && upscaler.value !== backend) {
         upscaler.value = backend;
         upscaler.dispatchEvent(new Event("change", {bubbles:true}));
       }
-      if (upscaler.value === "fsr" && (!history.disabled || !detailControl.disabled)) throw Error("DLSS options active in FSR mode");
+      if (upscaler.value === "fsr" && (!history.disabled || !detailControl.disabled || !model.disabled)) throw Error("DLSS options active in FSR mode");
+      if (upscaler.value === "dlss" && model.checked !== ${prefer45}) model.click();
       const generation = document.querySelector("#frame-generation:enabled");
       if (!button || !selector || !comparison || !history || !detailControl || !generation) throw Error("Popup controls unavailable");
       const previousOutput = selector.value;
@@ -310,7 +313,79 @@ try {
       };
     })()`, isolated.id);
   }
-  if (mode === "generation-proof") {
+  if (mode === "popup-ui") {
+    if (!local) throw Error("Use the local 24 FPS fixture for the popup test");
+    const watchTab = tab;
+    const {targetId} = await call("Target.createTarget", {
+      url:"chrome-extension://" + id + "/popup.html", background:true
+    });
+    ({sessionId:tab} = await call("Target.attachToTarget", {targetId, flatten:true}));
+    try {
+      const waitFor = async expression => {
+        for (let attempt = 0; attempt < 320; attempt++) {
+          if (await run(expression)) return;
+          await delay(100);
+        }
+        throw Error("Popup did not reach " + expression + " " + await run("document.body.innerText"));
+      };
+      const capture = async name => {
+        await delay(300);
+        // The background popup can have throttled transitions in headless Chrome.
+        await run("document.getAnimations().forEach(animation => animation.finish())");
+        const size = await run(`({width:document.body.offsetWidth,height:document.body.offsetHeight,
+          spill:document.body.scrollWidth > document.body.offsetWidth,
+          controls:[...document.querySelectorAll("select, button, input, summary")].filter(el =>
+            el.getClientRects().length && el.getBoundingClientRect().right > document.body.offsetWidth).map(el => el.id)})`);
+        if (size.spill || size.controls.length || size.height > 600) throw Error("Popup overflow " + JSON.stringify(size));
+        const {data} = await call("Page.captureScreenshot", {format:"png",captureBeyondViewport:true,
+          clip:{x:0, y:0, width:size.width, height:size.height, scale:1}}, tab);
+        await writeFile(resolve(".test", "popup-" + name + ".png"), Buffer.from(data, "base64"));
+        console.log(name, size.width, size.height);
+      };
+      await waitFor("!!document.querySelector('#enable:enabled')");
+      await run("chrome.storage.local.clear()");
+      await call("Page.reload", {}, tab);
+      await delay(400);
+      await waitFor("!!document.querySelector('#enable:enabled')");
+      const checkVersion = async expected => {
+        const label = await run("document.querySelector('#upscaler-version').innerText");
+        if (label !== expected) throw Error("Unexpected upscaler version label " + label);
+      };
+      await checkVersion("DLSS SDK 310.9.16 · Automatic preset");
+      await capture("home");
+      await run("document.querySelector('#open-tuning').click()");
+      await waitFor("document.querySelector('#back').offsetHeight > 0");
+      await run("document.querySelector('#dlss45').click(); document.querySelector('#temporal').click()");
+      await capture("settings");
+      await run("document.querySelector('#back').click()");
+      await run(`const picker = document.querySelector('#upscaler'); picker.value='fsr';
+        picker.dispatchEvent(new Event('change')); document.querySelector('#enable').click();
+        document.querySelector('#frame-generation').click();`);
+      await waitFor("document.querySelector('#open-tuning').hidden && !document.querySelector('#fps-group').hidden");
+      await delay(5200);
+      await checkVersion("WebGPU port · AMD reference v1.20210629");
+      await capture("fsr");
+      await run("document.querySelector('#debug summary').click()");
+      await waitFor("!document.querySelector('#copy-debug').disabled");
+      await capture("stats");
+      await run("document.querySelector('#debug summary').click(); document.querySelector('#compare').click()");
+      if (process.env.DLSS_TEST_GENERATION_UI === "1") {
+        await run("picker.value='dlss'; picker.dispatchEvent(new Event('change'))");
+        await waitFor("document.querySelector('#status').textContent.includes('DLSS Super Resolution active')");
+        await delay(5200);
+        await checkVersion("DLSS SDK 310.9.16 · DLSS 4.5 preferred");
+        await capture("dlss");
+        await run("picker.value='fsr'; picker.dispatchEvent(new Event('change'))");
+      }
+      const saved = await run("chrome.storage.local.get(null)");
+      if (!saved.enabled || !saved.frameGeneration || saved.upscaler !== 'fsr' || !saved.dlss45 ||
+          !saved.temporal || !saved.compare) throw Error("Popup settings failed to persist");
+    } finally {
+      await run("chrome.storage.local.clear()").catch(() => {});
+      tab = watchTab;
+      await call("Target.closeTarget", {targetId});
+    }
+  } else if (mode === "generation-proof") {
     await call("Log.enable", {}, tab);
     const result = await run(`(async () => {
       const width = 256, height = 144;
@@ -364,6 +439,18 @@ try {
       renderer.reset();
       renderer.remember(black, 3);
       const cutBefore = generated(white, 3, 4, 0.33)[0], cutAfter = generated(white, 3, 4, 0.66)[0];
+      // Nearly identical BT.709 luma, but a hard cut in chroma.
+      function solid(color) {
+        output.fillStyle = color;
+        output.fillRect(0, 0, width, height);
+        return new VideoFrame(sample, {timestamp:0});
+      }
+      const red = solid("#ff0000"), green = solid("#004c00");
+      renderer.reset();
+      renderer.remember(red, 11);
+      const redBefore = generated(green, 11, 12, 0.45)[0], redAfter = generated(green, 11, 12, 0.55)[0];
+      red.close();
+      green.close();
       const field = picture(0, 230);
       output.fillStyle = "#6b1414";
       output.font = "bold 36px sans-serif";
@@ -387,19 +474,19 @@ try {
       const adapter = renderer.device.adapterInfo;
       renderer.destroy();
       return {panError:panError/panSamples, warped:warped/count, blend:blend/count, difference:difference/count, cutBefore, cutAfter,
-        titleError:titleError/titleCount, disappearanceError:disappearanceError/titleCount,
+        redBefore, redAfter, titleError:titleError/titleCount, disappearanceError:disappearanceError/titleCount,
         adapter:{vendor:adapter?.vendor, architecture:adapter?.architecture, fallback:adapter?.isFallbackAdapter}};
     })().catch(error => ({error:error.message ?? String(error)}))`, isolated.id);
     console.log(JSON.stringify(result));
     if (result.error) throw Error(result.error);
     if (adapterWarning) throw Error(adapterWarning);
     if (!(result.panError < 2) || result.warped >= result.blend || result.difference < 5 || result.cutBefore > 5 || result.cutAfter < 250 ||
-        !(result.titleError < 4 && result.disappearanceError < 4)) {
+        !(result.redBefore > 250 && result.redAfter < 5 && result.titleError < 4 && result.disappearanceError < 4)) {
       throw Error("Motion interpolation, cut handling, or overlay protection failed");
     }
-  } else if (mode === "generation-proof-4k") {
+  } else if (mode === "generation-proof-4k" || mode === "generation-proof-720p") {
     const result = await run(`(async () => {
-      const width = 3840, height = 2160, margin = 160;
+      const width = ${mode === "generation-proof-4k" ? 3840 : 1280}, height = width * 9 / 16, margin = 160;
       const canvas = document.createElement("canvas"), sample = document.createElement("canvas");
       canvas.width = sample.width = width;
       canvas.height = sample.height = height;
@@ -477,7 +564,7 @@ try {
       const cases = [];
       for (const scale of [4, 16]) {
         const texture = makeTexture(scale);
-        for (const [sx, sy] of [[-11,0],[-6,0],[4,0],[7,0],[12,0],[7,-5],[-9,6]]) {
+        for (const [sx, sy] of [[-11,0],[-6,0],[4,0],[7,0],[12,0],[7,-5],[-9,6],[26,6],[-36,8]]) {
           cases.push({kind:scale === 4 ? "stress" : "realistic",
             scale, sx, sy, error:measure(texture, sx, sy)});
         }
@@ -572,8 +659,8 @@ try {
         const erased = strokeMetrics(truth, new Uint8ClampedArray(truth.length).fill(255), 0, 0);
         if (erased.missing !== 8 || erased.mass !== 1) throw Error("Erased strokes escaped detection");
       }
-      // Matched motion: a 9-texel shift on the old 256 grid is 135 output px at 4K.
-      cases.push({kind:"matched", scale:60, sx:135, sy:0, error:measure(makeTexture(60), 135, 0)});
+      const shift = 18 * width / 512;
+      cases.push({kind:"matched", scale:60, sx:shift, sy:0, error:measure(makeTexture(60), shift, 0)});
       const backdrop = makeTexture(16);
       const unmarked = picture(backdrop, 0, 0);
       const marked = picture(backdrop, 5.25, -3.5, true);
@@ -601,16 +688,16 @@ try {
     if (result.error) throw Error(result.error);
     if (adapterWarning) throw Error(adapterWarning);
     const failed = result.cases.filter(item => !Number.isFinite(item.error) || item.error >= 2);
-    if (failed.length) throw Error("4K pan interpolation missed its error budget: " + JSON.stringify(failed));
+    if (failed.length) throw Error("Pan interpolation missed its error budget: " + JSON.stringify(failed));
     const lineFailed = result.lineArt.filter(item => item.missing || !Number.isFinite(item.centroid) ||
       !Number.isFinite(item.mass) || item.centroid >= 1 || item.mass >= 0.35);
     if (lineFailed.length) throw Error("Line-art regression: " + JSON.stringify(lineFailed));
     if (Math.abs(result.appearsBefore) > 8 || result.appearsAfter < 175 ||
         result.disappearsBefore < 175 || Math.abs(result.disappearsAfter) > 8) {
-      throw Error("4K pan blending did not preserve the nearest title state");
+      throw Error("Pan blending did not preserve the nearest title state");
     }
   } else if (mode === "fsr-ui") {
-    const edge = await run(`(async () => {
+    const {edge, peak} = await run(`(async () => {
       const source = document.createElement("canvas"), target = document.createElement("canvas");
       source.width = source.height = 16;
       target.width = target.height = 32;
@@ -622,10 +709,21 @@ try {
         renderer.draw(frame);
         const sample = document.createElement("canvas").getContext("2d", {willReadFrequently:true});
         sample.drawImage(target, 0, 0);
-        return [...sample.getImageData(12, 10, 8, 1).data].filter((_, i) => i % 4 === 0);
+        const edge = [...sample.getImageData(12, 10, 8, 1).data].filter((_, i) => i % 4 === 0);
+        // At 1:1 an isolated eight-level speck should not gain contrast.
+        target.width = target.height = 16;
+        paint.fillStyle = "#808080"; paint.fillRect(0, 0, 16, 16);
+        paint.fillStyle = "#888888"; paint.fillRect(8, 8, 1, 1);
+        const noisy = new VideoFrame(source, {timestamp:1});
+        try {
+          if (!renderer.draw(noisy)) throw Error("FSR noise check skipped");
+          sample.drawImage(target, 0, 0);
+          return {edge, peak:sample.getImageData(8, 8, 1, 1).data[0]};
+        } finally { noisy.close(); }
       } finally { frame.close(); renderer.destroy(); }
     })()`, isolated.id);
     const expected = [48,48,44,58,151,164,160,160];
+    if (Math.abs(peak - 136) > 2) throw Error("FSR amplified a speck: " + peak);
     if (edge.some((value,i) => Math.abs(value - expected[i]) > 3)) throw Error("Unexpected FSR edge: " + edge);
     await run("globalThis.helperStarts = 0; const originalStart = startSession; startSession = () => { helperStarts++; originalStart(); };", isolated.id);
     async function waitForFsr(expression) {
@@ -668,6 +766,69 @@ try {
       await setPopup(id, false, undefined, false, false, 0, false, undefined, "dlss");
     }
     await waitForFsr("!session && !fsrRenderer && overlay.hidden");
+  } else if (mode === "generation-loop") {
+    if (!local) throw Error("Use the local 24 FPS fixture for the loop test");
+    const backend = process.env.DLSS_TEST_BACKEND ?? "source";
+    if (!["source", "dlss", "fsr"].includes(backend)) throw Error("Unknown playback backend");
+    await setPopup(id, backend !== "source", "2160p", false, false, requestedDetail, true, undefined,
+      backend === "fsr" ? "fsr" : "dlss");
+    try {
+      for (let i = 0; i < 300; i++) {
+        if (await run("stats.generated >= 15 && !overlay.hidden", isolated.id)) break;
+        await delay(100);
+      }
+      if (!await run("stats.generated >= 15", isolated.id)) {
+        throw Error("Frame generation inactive: " + JSON.stringify(await run("debugSnapshot()", isolated.id)));
+      }
+      await run("video.currentTime = video.duration - 6", isolated.id);
+      const sample = await run(`new Promise(resolve => {
+        const start = performance.now();
+        let previous, lastTime, lastClock, loop, resumed, rewinds = 0, visible = 0;
+        const steps = [], gaps = [];
+        clearStats();
+        function observe(now) {
+          const clock = video.currentTime;
+          if (clock < lastClock - 1) {
+            loop = now;
+            previous = lastTime = undefined;
+          }
+          lastClock = clock;
+          const media = generatedCanvas.hidden ? lastShown?.media : generatedMedia;
+          if (!video.seeking && !overlay.hidden && media !== undefined && media <= clock + 0.04 && media !== previous) {
+            if (loop && !resumed && !generatedCanvas.hidden) resumed = now - loop;
+            if (previous !== undefined) {
+              const step = (media - previous) * 1000;
+              if (step <= 0) rewinds++;
+              steps.push(step);
+              gaps.push(now - lastTime);
+            }
+            previous = media;
+            lastTime = now;
+            visible++;
+          }
+          if (now - start < 11000) { requestAnimationFrame(observe); return; }
+          resolve({visible, fps:visible * 1000 / (now - start), resumed, rewinds,
+            gapsOver25:gaps.filter(ms => ms > 25).length, gapMs:summary(gaps),
+            stepErrorMs:summary(steps.map(step => Math.abs(step - generationPeriod))),
+            playback:debugSnapshot()});
+        }
+        requestAnimationFrame(observe);
+      })`, isolated.id, false, 20000);
+      console.log(JSON.stringify({backend, ...sample}));
+      if (backend === "dlss" && prefer45 && !(sample.playback.dlss45 && sample.playback.dlss45Supported &&
+          sample.playback.presetHint === "M")) {
+        throw Error("DLSS 4.5 preference did not reach a compatible helper");
+      }
+      if (backend === "dlss" && requestedDetail && sample.playback.shownDetail !== requestedDetail) {
+        throw Error("Requested detail mode did not reach the displayed frame");
+      }
+      if (!Number.isFinite(sample.resumed) || sample.resumed > 500 || sample.rewinds ||
+          sample.fps < 50 || sample.stepErrorMs.median > 1) {
+        throw Error("Loop playback failed to recover smoothly");
+      }
+    } finally {
+      await setPopup(id, false, undefined, false, false, 0, false, undefined, "dlss");
+    }
   } else if (mode === "generation-source") {
     async function waitForState(description, expression, attempts = 60) {
       for (let attempt = 0; attempt < attempts; attempt++) {
@@ -1488,6 +1649,8 @@ try {
       trace:await run("clearInterval(traceTimer); frameTrace", isolated.id)
     }));
     console.log(JSON.stringify({playback}, null, 2));
+    if (prefer45 && !(playback.dlss45 && playback.dlss45Supported && playback.presetHint ===
+        (playback.inputHeight * 5 <= parseInt(playback.output) * 2 ? "L" : "M"))) throw Error("DLSS 4.5 preset hint unavailable");
     if (detail && playback.shownDetail !== detail) throw Error("Expected Detail boost level was unavailable during playback");
     if (process.env.DLSS_REQUIRE_INTERFRAME === "1" && !playback.interframe) {
       throw Error("No inter-frame H.264 output active at the end of playback");

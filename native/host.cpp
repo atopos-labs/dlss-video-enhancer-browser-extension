@@ -202,15 +202,22 @@ public:
         logEvaluation();
     }
 
-    bool renderVideo(const char* input, bool nv12, bool fullRange, bool bt601, const FrameTime* time = nullptr) {
+    bool renderVideo(const char* input, bool nv12, bool fullRange, bool bt601, const FrameTime* time = nullptr,
+        bool restoreDetail = false) {
         frameHasDetail = false;
         if (!resultView) initializeVideo();
         const Layout layout{nv12, fullRange, bt601 ? 0.299f : 0.2126f, bt601 ? 0.114f : 0.0722f,
-            inputWidth, inputHeight, outputWidth, outputHeight};
-        context->UpdateSubresource(yuvIn.Get(), 0, nullptr, input, 0, 0);
-        context->UpdateSubresource(layoutBuffer.Get(), 0, nullptr, &layout, 0, 0);
+            inputWidth, inputHeight, outputWidth, outputHeight, restoreDetail, {}};
+        // Alternate upload targets so the GPU can finish sampling the previous frame.
+        uploadIndex ^= 1;
+        context->UpdateSubresource(yuvIn[uploadIndex].Get(), 0, nullptr, input, 0, 0);
+        if (!hasLayout || !(layout == lastLayout)) {
+            context->UpdateSubresource(layoutBuffer.Get(), 0, nullptr, &layout, 0, 0);
+            lastLayout = layout;
+            hasLayout = true;
+        }
         context->CSSetConstantBuffers(0, 1, layoutBuffer.GetAddressOf());
-        dispatch(decode.Get(), 0, yuvView.Get(), colorView.Get(), (inputWidth + 15) / 16, (inputHeight + 15) / 16);
+        dispatch(decode.Get(), 0, yuvView[uploadIndex].Get(), colorView.Get(), (inputWidth + 15) / 16, (inputHeight + 15) / 16);
         if (!time) {
             historyValid = false;
             evaluateGpu();
@@ -220,8 +227,8 @@ public:
     }
 
     void applyDetail(unsigned level) {
-        auto& shader = level == 2 ? sharpenStrong : sharpen;
-        if (!shader) shader = compileShader(level == 2 ? "SharpenStrong" : "Sharpen");
+        auto& shader = level == 3 ? sharpenAdaptive : level == 2 ? sharpenStrong : sharpen;
+        if (!shader) shader = compileShader(level == 3 ? "SharpenAdaptive" : level == 2 ? "SharpenStrong" : "Sharpen");
         if (!detailTexture) {
             auto surface = textureViews(outputWidth, outputHeight, DXGI_FORMAT_R8G8B8A8_UNORM);
             detailTexture = std::move(surface.texture);
@@ -291,6 +298,8 @@ private:
         UINT nv12, fullRange;
         float kr, kb;
         UINT sourceWidth, sourceHeight, targetWidth, targetHeight;
+        UINT restoreDetail, padding[3];
+        bool operator==(const Layout&) const = default;
     };
 
     void dispatch(ID3D11ComputeShader* shader, UINT slot, ID3D11ShaderResourceView* input,
@@ -319,8 +328,7 @@ private:
 
     void initializeVideo() {
         if (!decode) decode = compileShader("Decode");
-        if (!yuvView) {
-            yuvIn = buffer(inputYuvBytes, D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS);
+        if (!yuvView[0]) {
             layoutBuffer = buffer(sizeof(Layout), D3D11_BIND_CONSTANT_BUFFER);
             D3D11_SHADER_RESOURCE_VIEW_DESC input{};
             input.Format = DXGI_FORMAT_R32_TYPELESS;
@@ -328,7 +336,10 @@ private:
             input.BufferEx.NumElements = inputYuvBytes / 4;
             input.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
             check(device->CreateUnorderedAccessView(color.Get(), nullptr, &colorView), "Create RGB output view");
-            check(device->CreateShaderResourceView(yuvIn.Get(), &input, &yuvView), "Create YUV input view");
+            for (unsigned i = 0; i < 2; ++i) {
+                yuvIn[i] = buffer(inputYuvBytes, D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS);
+                check(device->CreateShaderResourceView(yuvIn[i].Get(), &input, &yuvView[i]), "Create YUV input view");
+            }
         }
         check(device->CreateShaderResourceView(result.Get(), nullptr, &resultView), "Create RGB input view");
     }
@@ -394,10 +405,10 @@ private:
         const bool continuous = historyValid && time.generation == previousTime.generation &&
             time.microseconds > previousTime.microseconds && time.microseconds - previousTime.microseconds <= 100000 &&
             fullRange == previousFullRange && bt601 == previousBt601;
-        const bool cut = updateSceneSamples(reinterpret_cast<const unsigned char*>(input));
+        const bool cut = updateSceneSamples(reinterpret_cast<const unsigned char*>(input), lastLayout.nv12 != 0);
         const bool reuse = continuous && !cut;
         historyValid = false;
-        dispatch(downsampleLuma.Get(), 0, yuvView.Get(), currentLuma.output.Get(), (inputWidth / 4 + 7) / 8,
+        dispatch(downsampleLuma.Get(), 0, yuvView[uploadIndex].Get(), currentLuma.output.Get(), (inputWidth / 4 + 7) / 8,
             (inputHeight / 4 + 7) / 8);
         if (reuse) {
             ID3D11ShaderResourceView* previous = previousLuma.input.Get();
@@ -423,19 +434,36 @@ private:
         return reuse;
     }
 
-    bool updateSceneSamples(const unsigned char* luma) {
+    bool updateSceneSamples(const unsigned char* luma, bool interleaved) {
         size_t index = 0;
         unsigned largeChanges = 0, totalChange = 0;
+        // A cut between similarly lit scenes may change few samples by 36
+        // levels. Compare the distribution too, which stays stable on pans.
+        int histogramDelta[16]{};
+        const auto* chroma = luma + inputWidth * inputHeight;
+        unsigned sumU = 0, sumV = 0;
         for (UINT y = 8; y < inputHeight; y += 16) {
             for (UINT x = 8; x < inputWidth; x += 16) {
                 const auto value = luma[y * inputWidth + x];
+                const UINT uv = (y / 2) * (inputWidth / 2) + x / 2;
+                sumU += chroma[interleaved ? 2 * uv : uv];
+                sumV += chroma[interleaved ? 2 * uv + 1 : inputWidth * inputHeight / 4 + uv];
                 const auto change = static_cast<unsigned>(std::abs(value - sceneSamples[index]));
+                ++histogramDelta[value >> 4];
+                --histogramDelta[sceneSamples[index] >> 4];
                 largeChanges += change > 36;
                 totalChange += change;
                 sceneSamples[index++] = value;
             }
         }
-        return largeChanges * 2 > index && totalChange > 38 * index;
+        unsigned changedMass = 0;
+        for (int delta : histogramDelta) changedMass += std::max(0, delta);
+        const int meanU = static_cast<int>(sumU / index), meanV = static_cast<int>(sumV / index);
+        const bool colorCut = std::abs(meanU - previousU) + std::abs(meanV - previousV) > 48;
+        previousU = meanU;
+        previousV = meanV;
+        return colorCut || (largeChanges * 2 > index && totalChange > 38 * index) ||
+            (changedMass * 3 > index && totalChange > 16 * index);
     }
 
     void evaluateGpu(ID3D11Texture2D* estimatedMotion = nullptr, float frameMs = 1000.0f / 30) {
@@ -478,8 +506,11 @@ private:
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
     ComPtr<ID3D11Texture2D> color, result, staging, depth, motion;
-    ComPtr<ID3D11Buffer> yuvIn, yuvOut, yuvStaging, layoutBuffer;
-    ComPtr<ID3D11ShaderResourceView> yuvView, resultView;
+    ComPtr<ID3D11Buffer> yuvIn[2], yuvOut, yuvStaging, layoutBuffer;
+    ComPtr<ID3D11ShaderResourceView> yuvView[2], resultView;
+    unsigned uploadIndex = 0;
+    Layout lastLayout{};
+    bool hasLayout = false;
     ComPtr<ID3D11UnorderedAccessView> colorView, packedView;
     ComPtr<ID3D11ComputeShader> decode, encode;
     ComPtr<ID3D11ComputeShader> downsampleLuma, estimateCameraMotion, estimateMotion, expandMotion;
@@ -487,6 +518,7 @@ private:
     TextureViews currentLuma, previousLuma, cameraMotion, blockMotion, pixelMotion;
     const UINT inputWidth, inputHeight, inputYuvBytes;
     std::vector<unsigned char> sceneSamples;
+    int previousU = 0, previousV = 0;
     FrameTime previousTime{};
     bool historyValid = false, previousFullRange = false, previousBt601 = false;
     std::unique_ptr<Nvenc> encoder;
@@ -497,7 +529,7 @@ private:
     ComPtr<ID3D11Texture2D> detailTexture;
     ComPtr<ID3D11ShaderResourceView> detailView;
     ComPtr<ID3D11UnorderedAccessView> detailOutput;
-    ComPtr<ID3D11ComputeShader> sharpen, sharpenStrong;
+    ComPtr<ID3D11ComputeShader> sharpen, sharpenStrong, sharpenAdaptive;
     bool frameHasDetail = false;
     NVSDK_NGX_Parameter* params = nullptr;
     NVSDK_NGX_Handle* feature = nullptr;
@@ -549,6 +581,12 @@ static int streamProof(Dlss& dlss, const wchar_t* inputPath, const wchar_t* outp
     return 0;
 }
 
+// Preserve fine detail when the enhanced picture is encoded for Chrome.
+// Limit the larger packets to slow, inter-coded material.
+static UINT streamQp(bool highFidelity, unsigned detail) {
+    return highFidelity ? (detail == 3 ? 13 : 16) : 19;
+}
+
 static int videoProof(Dlss& dlss, const OutputProfile& profile, const wchar_t* inputPath, const wchar_t* outputPath,
     unsigned fps, bool temporal, UINT keyInterval, unsigned detail) {
     if (fps != 30 && fps != 60) throw std::runtime_error("Proof input must have a 30 or 60 FPS cadence");
@@ -562,10 +600,10 @@ static int videoProof(Dlss& dlss, const OutputProfile& profile, const wchar_t* i
     while (input.read(source.data(), source.size())) {
         const FrameTime time{0, frames * 1000000ull / fps};
         const auto start = Clock::now();
-        const bool retained = dlss.renderVideo(source.data(), false, false, false, temporal ? &time : nullptr);
+        const bool retained = dlss.renderVideo(source.data(), false, false, false, temporal ? &time : nullptr, detail == 3);
         if (detail) dlss.applyDetail(detail);
         if (keyInterval) {
-            const UINT qp = keyInterval > 1 && fps <= 30 ? 16 : 19;
+            const UINT qp = streamQp(keyInterval > 1 && fps <= 30, detail);
             if (!dlss.encodeVideo(result, keyInterval, frames % keyInterval == 0 || (temporal && !retained), nullptr, qp)) {
                 throw std::runtime_error("Hardware bitstream unavailable");
             }
@@ -684,6 +722,7 @@ static int serve(std::string origin, const std::filesystem::path& runtime, const
     uint64_t lastEncodedId = 0, lastStreamEpoch = 0;
     bool lastUsedTemporal = false;
     unsigned lastUsedDetail = 0;
+    auto currentPreset = NVSDK_NGX_DLSS_Hint_Render_Preset_Default;
     httplib::Server server;
     server.new_task_queue = [] { return new httplib::ThreadPool(8, 4); };
     server.set_tcp_nodelay(true);
@@ -703,7 +742,7 @@ static int serve(std::string origin, const std::filesystem::path& runtime, const
         response.set_header("Access-Control-Allow-Origin", origin);
         response.set_header("Vary", "Origin");
         response.set_header("Cache-Control", "no-store");
-        response.set_header("Access-Control-Expose-Headers", "Server-Timing, X-DLSS-History, X-DLSS-Reference, X-DLSS-Detail, X-DLSS-Drop, X-DLSS-QP");
+        response.set_header("Access-Control-Expose-Headers", "Server-Timing, X-DLSS-History, X-DLSS-Reference, X-DLSS-Detail, X-DLSS-Drop, X-DLSS-QP, X-DLSS-Preset");
     };
     server.Options("/frame", [&](const httplib::Request& request, httplib::Response& response) {
         if (!allowedOrigin(request)) { response.status = 403; return; }
@@ -738,7 +777,8 @@ static int serve(std::string origin, const std::filesystem::path& runtime, const
         const auto* profile = outputProfile(request.get_param_value("output"));
         const bool temporal = request.get_param_value("temporal") == "1";
         const auto detailParam = request.get_param_value("detail");
-        const unsigned detail = detailParam == "2" ? 2 : detailParam == "1" ? 1 : 0;
+        const unsigned detail = detailParam == "3" ? 3 : detailParam == "2" ? 2 : detailParam == "1" ? 1 : 0;
+        const auto model = request.get_param_value("model");
         uint64_t frameId = 0, streamEpoch = 0;
         FrameTime time{};
         uint64_t width = defaultWidth, height = defaultHeight;
@@ -749,6 +789,7 @@ static int serve(std::string origin, const std::filesystem::path& runtime, const
             (layout != "i420" && layout != "nv12") || (matrix != "709" && matrix != "601") ||
             (range != "full" && range != "limited") || !profile ||
             (!detailParam.empty() && detail == 0) ||
+            (!model.empty() && model != "4.5") ||
             (request.has_param("id") && (!unsignedParam(request, "id", frameId) || !frameId)) ||
             (interframe && (!frameId || !unsignedParam(request, "epoch", streamEpoch))) ||
             (temporal && (!frameId || !unsignedParam(request, "generation", time.generation) ||
@@ -756,6 +797,8 @@ static int serve(std::string origin, const std::filesystem::path& runtime, const
             response.status = 400;
             return;
         }
+        const auto preset = model.empty() ? NVSDK_NGX_DLSS_Hint_Render_Preset_Default :
+            height * 5 <= profile->height * 2 ? NVSDK_NGX_DLSS_Hint_Render_Preset_L : NVSDK_NGX_DLSS_Hint_Render_Preset_M;
         const auto queued = Clock::now();
         if (!evaluation.acquire(frameId)) {
             response.set_header("X-DLSS-Drop", "busy");
@@ -765,7 +808,8 @@ static int serve(std::string origin, const std::filesystem::path& runtime, const
         std::unique_lock gate(evaluation, std::adopt_lock);
         // Concurrent HTTP uploads can reach the GPU out of capture order.
         if (frameId && frameId <= lastFrameId && (interframe || temporal || lastUsedTemporal ||
-            detail != lastUsedDetail || profile != currentProfile || width != currentWidth || height != currentHeight)) {
+            detail != lastUsedDetail || profile != currentProfile || preset != currentPreset ||
+            width != currentWidth || height != currentHeight)) {
             response.set_header("X-DLSS-Drop", "superseded");
             response.status = 429;
             return;
@@ -785,7 +829,8 @@ static int serve(std::string origin, const std::filesystem::path& runtime, const
                 currentHeight = static_cast<UINT>(height);
                 currentProfile = nullptr;
             }
-            if (currentProfile != profile) {
+            if (currentProfile != profile || currentPreset != preset) {
+                currentPreset = preset;
                 backendError.clear();
                 currentProfile = profile;
                 configured = false;
@@ -798,11 +843,12 @@ static int serve(std::string origin, const std::filesystem::path& runtime, const
                 dlss = std::move(replacement);
             }
             if (!configured) {
-                dlss->configure(*profile);
+                dlss->configure(*profile, currentPreset);
                 configured = true;
             }
             const bool reused = dlss->renderVideo(pixels.data(), layout == "nv12", range == "full", matrix == "601",
-                temporal ? &time : nullptr);
+                temporal ? &time : nullptr, detail == 3);
+            if (!model.empty()) response.set_header("X-DLSS-Preset", preset == NVSDK_NGX_DLSS_Hint_Render_Preset_L ? "L" : "M");
             if (temporal) response.set_header("X-DLSS-History", reused ? "reused" : "reset");
             if (detail) {
                 dlss->applyDetail(detail);
@@ -811,7 +857,7 @@ static int serve(std::string origin, const std::filesystem::path& runtime, const
             if (interframe) {
                 const bool restart = !lastEncodedId || streamEpoch != lastStreamEpoch || (temporal && !reused) ||
                     request.get_param_value("key") == "1";
-                const UINT qp = request.get_param_value("fidelity") == "high" ? 16 : 19;
+                const UINT qp = streamQp(request.get_param_value("fidelity") == "high", detail);
                 reference = lastEncodedId;
                 encoded = dlss->encodeVideo(response.body, videoKeyInterval, restart, &idr, qp, &pendingPacket);
                 if (encoded) {
@@ -886,7 +932,8 @@ static int serve(std::string origin, const std::filesystem::path& runtime, const
         server.wait_until_ready();
         nativeMessage("{\"port\":" + std::to_string(port) +
             ",\"token\":\"" + authorization.substr(7) +
-            "\",\"inFlightLimit\":2,\"streamingInFlightLimit\":6,\"avc\":true,\"avcInter\":true,\"temporal\":true,\"detail\":true,\"strongDetail\":true,\"variableInput\":true}");
+            "\",\"inFlightLimit\":2,\"streamingInFlightLimit\":6,\"avc\":true,\"avcInter\":true,\"temporal\":true,\"detail\":true,"
+            "\"strongDetail\":true,\"adaptiveDetail\":true,\"dlss45\":true,\"variableInput\":true}");
         // Chrome owns the control channel. Closing the Native Messaging port ends the session.
         (void)std::getc(stdin);
     } catch (...) {
@@ -927,16 +974,17 @@ int wmain(int argc, wchar_t** argv) {
         }
         if ((argc == 8 || argc == 9) && std::wstring_view(argv[1]) == L"--video-proof") {
             const std::wstring_view name(argv[4]), mode(argv[6]), format(argv[7]);
-            const std::wstring_view strongSuffix = L"-detail-strong", detailSuffix = L"-detail";
-            const unsigned detail = mode.ends_with(strongSuffix) ? 2 : mode.ends_with(detailSuffix) ? 1 : 0;
-            const auto historyMode = mode.substr(0, mode.size() - (detail == 2 ? strongSuffix.size() : detail == 1 ? detailSuffix.size() : 0));
+            const auto split = mode.find(L'-');
+            const auto historyMode = mode.substr(0, split);
+            const auto suffix = mode.substr(historyMode.size());
+            const unsigned detail = suffix == L"-adaptive" ? 3 : suffix == L"-detail-strong" ? 2 : suffix == L"-detail" ? 1 : 0;
             const std::wstring_view presetName = argc == 9 ? argv[8] : L"auto";
             const auto* profile = name == L"1440p" ? &qhd : name == L"1800p" ? &intermediate :
                 name == L"2160p" ? &uhd : nullptr;
-            if (!profile || (historyMode != L"frame" && historyMode != L"temporal") ||
+            if (!profile || (!suffix.empty() && !detail) || (historyMode != L"frame" && historyMode != L"temporal") ||
                 (format != L"nv12" && format != L"avc" && format != L"avc-p") ||
                 (presetName != L"auto" && presetName != L"J" && presetName != L"K" && presetName != L"M")) {
-                throw std::runtime_error("Usage: --video-proof input.i420 output 1440p|1800p|2160p 30|60 frame|temporal [-detail or -detail-strong suffix] nv12|avc|avc-p [auto|J|K|M]");
+                throw std::runtime_error("Usage: --video-proof input.i420 output 1440p|1800p|2160p 30|60 frame|temporal [-adaptive, -detail or -detail-strong suffix] nv12|avc|avc-p [auto|J|K|M]");
             }
             const auto preset = presetName == L"J" ? NVSDK_NGX_DLSS_Hint_Render_Preset_J :
                 presetName == L"K" ? NVSDK_NGX_DLSS_Hint_Render_Preset_K :

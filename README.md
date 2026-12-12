@@ -63,8 +63,12 @@ Protected content, HDR, and streams Chrome blocks from frame access keep playing
 ## Compare and troubleshoot
 
 - **Compare with original** puts the source on the left and the processed picture on the right. Drag the divider or focus it and use the arrow keys. Pause a DLSS comparison and choose **2× zoom** to inspect detail.
-- **Detail boost** applies optional sharpening after DLSS. **Temporal DLSS** is experimental and defaults to off.
-- **Debug stats** is available from the in-player badge and from the extension popup. It shows source and output FPS, dropped frames, picture lag, capture and transfer timings, and the active processing mode. Use **Copy stats as JSON** when reporting a problem.
+- **DLSS settings** opens the model, detail and temporal controls when NVIDIA DLSS is selected. Use the back arrow or Escape to return to the main controls.
+- **Prefer DLSS 4.5** requests NVIDIA preset M, or L when input height is at most 40% of output height. Debug stats show the requested preset. The driver can override this hint. Leave the switch off for the SDK default.
+- **Detail boost** offers Standard and Strong sharpening after DLSS. Adaptive also softens weak compression seams before upscaling and limits sharpening on noisy or high-contrast areas. It uses larger H.264 packets on slow 4K video. Start with Off and compare against Adaptive on your own clips.
+- **Temporal DLSS** estimates motion from decoded frames and resets its history after cuts. It remains experimental and defaults to off. If motion leaves trails, turn it off.
+- **AMD FSR 1** uses WebGPU and reduces sharpening on isolated noise. The [AMD FSR SDK](https://gpuopen.com/amd-fsr-sdk/) requires a different native graphics backend for temporal upscaling. Decoded browser video lacks the renderer's depth and jitter data.
+- **Playback stats** opens from the activity icon in the popup header. It shows the detected video size, displayed resolution, frame rates, picture lag, drops and fallbacks. Open **Technical report** for capture and transfer timings, or use **Copy JSON** when reporting a problem. The in-player badge also opens the full report.
 - **Still showing the original?** Check Chrome’s site access, the source resolution, and playback speed. If 4K falls behind, try **Auto** or 1440p.
 - **Helper missing?** Check the executable and DLL paths, then rerun the registration command for the extension ID in your current Chrome profile.
 
@@ -90,7 +94,7 @@ The standalone sample was measured in 0.17.0. The fullscreen results come from e
 
 DLSS runs NVIDIA NGX D3D11 `SuperSampling` on the local RTX GPU. Chrome Native Messaging starts the helper, and frame data travels through an authenticated connection to `127.0.0.1`. Standalone WebGPU reads decoded frames directly in Chrome and uses optical flow to interpolate them. The extension requests site access to detect video elements and draw processed frames inside the page. The release archives contain source and extension files. The build script fetches SDK dependencies separately. [Extension source](extension/) · [Windows helper](native/host.cpp) · [Release packaging](tools/package-release.ps1)
 
-FSR 1 runs a WebGPU port of AMD's spatial EASU upscaling and RCAS sharpening passes using decoded SDR frames. Chrome must expose a hardware WebGPU adapter to the page. This release was tested on NVIDIA RTX hardware. The AMD MIT notice is included with the shader. [AMD reference implementation](https://github.com/GPUOpen-Effects/FidelityFX-FSR) · [WebGPU port](extension/fsr.js)
+FSR 1.0 uses a WebGPU port of AMD's [v1.20210629 reference shaders](https://github.com/GPUOpen-Effects/FidelityFX-FSR/blob/master/ffx-fsr/ffx_fsr1.h) for EASU upscaling and RCAS sharpening of decoded SDR frames. Chrome must expose a hardware WebGPU adapter to the page. This release was tested on NVIDIA RTX hardware. The AMD MIT notice is included with the shader. [AMD reference implementation](https://github.com/GPUOpen-Effects/FidelityFX-FSR) · [WebGPU port](extension/fsr.js)
 
 The native build pins NVIDIA DLSS SDK **310.9.16**, cpp-httplib, LZ4, and the NVENC headers. The per-frame input approach draws on the DLSS backend in `dlss5-video-player`. Project-wide licensing is pending. [Pinned dependencies](tools/fetch-deps.ps1) · [NVIDIA SDK license](https://github.com/NVIDIA/DLSS/blob/v310.9.16/LICENSE.txt) · [Reference implementation](https://github.com/2600th/dlss5-video-player/blob/c6bfdb3b2ecf8003b1d33b51b0da517459fafed0/src/DLSSBackend.cpp)
 

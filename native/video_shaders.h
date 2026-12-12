@@ -13,6 +13,7 @@ cbuffer VideoLayout : register(b0) {
     uint sourceHeight;
     uint targetWidth;
     uint targetHeight;
+    uint restoreDetail;
 };
 uint ReadByte(uint address) {
     return (YuvInput.Load(address & ~3u) >> ((address & 3u) * 8u)) & 255u;
@@ -161,8 +162,17 @@ void EstimateMotion(uint3 id : SV_DispatchThreadID) {
 [numthreads(16, 16, 1)]
 void ExpandMotion(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= uint2(sourceWidth, sourceHeight))) return;
-    // Do not interpolate across two blocks that may describe different surfaces.
-    PixelMotion[id.xy] = MotionInput[id.xy / 16];
+    // Smooth subpixel differences between neighbouring blocks on one
+    // surface. Do not pull in motion from a different moving object.
+    int2 block = int2(id.xy / 16);
+    int2 limit = (int2(sourceWidth, sourceHeight) - 1) / 16;
+    float2 center = MotionInput[block];
+    float2 offset = (float2(id.xy % 16) + 0.5) / 16.0 - 0.5;
+    int2 direction = int2(sign(offset));
+    float2 x = MotionInput[clamp(block + int2(direction.x, 0), 0, limit)] - center;
+    float2 y = MotionInput[clamp(block + int2(0, direction.y), 0, limit)] - center;
+    float2 weight = abs(offset) * saturate(1.0 - float2(dot(x,x), dot(y,y)) * 0.25);
+    PixelMotion[id.xy] = center + x * weight.x + y * weight.y;
 }
 
 [numthreads(16, 16, 1)]
@@ -173,6 +183,26 @@ void Decode(uint3 id : SV_DispatchThreadID) {
     uint uAddress = lumaBytes + (interleaved ? 2 * uv : uv);
     uint vAddress = interleaved ? uAddress + 1 : lumaBytes + lumaBytes / 4 + uv;
     float y = float(ReadByte(id.y * sourceWidth + id.x));
+    // Soften weak steps at codec block boundaries only when both sides
+    // are locally flat. Leave high-contrast edges and fine lines alone.
+    if (restoreDetail) {
+        float center = y;
+        int addr = int(id.y * sourceWidth + id.x);
+        [unroll] for (uint axis = 0; axis < 2; ++axis) {
+            uint pos = id[axis];
+            uint extent = axis ? sourceHeight : sourceWidth;
+            if (pos >= 2 && pos + 2 < extent && ((pos + 1) & 7u) <= 1) {
+                int stride = axis ? int(sourceWidth) : 1;
+                int step = (pos & 7u) == 0 ? -stride : stride;
+                float across = float(ReadByte(addr + step));
+                float slope = max(abs(center - float(ReadByte(addr - step))),
+                                  abs(across - float(ReadByte(addr + 2 * step))));
+                float delta = across - center;
+                float flat = 1.0 - smoothstep(1.0, 4.0, slope);
+                y += delta * 0.25 * flat * (1.0 - smoothstep(5.0, 12.0, abs(delta)));
+            }
+        }
+    }
     float u = float(ReadByte(uAddress)) - 128.0;
     float v = float(ReadByte(vAddress)) - 128.0;
     y = fullRange ? y / 255.0 : (y - 16.0) / 219.0;
@@ -202,6 +232,13 @@ void SharpenPixel(uint3 id, float amount, float maxDelta) {
     float high = max(center, max(max(left, right), max(top, bottom)));
     float detail = center - (left + right + top + bottom) * 0.25;
     float weight = smoothstep(3.0 / 255.0, 15.0 / 255.0, high - low);
+    if (restoreDetail) {
+        // Prefer coherent edges to isolated peaks and alternating noise.
+        float contrast = high - low;
+        float gradient = max(abs(left - right), abs(top - bottom));
+        weight *= smoothstep(0.2, 0.75, gradient / max(contrast, 1.0 / 255.0));
+        weight *= 1.0 - smoothstep(0.25, 0.65, contrast);
+    }
     float delta = clamp(detail * weight * amount, -maxDelta, maxDelta);
     // Keep sharpened luma inside the existing edge extrema to avoid halos.
     DetailOutput[id.xy] = float4(saturate(rgb + (clamp(center + delta, low, high) - center)), 1.0);
@@ -215,6 +252,11 @@ void Sharpen(uint3 id : SV_DispatchThreadID) {
 [numthreads(16, 16, 1)]
 void SharpenStrong(uint3 id : SV_DispatchThreadID) {
     SharpenPixel(id, 1.25, 14.0 / 255.0);
+}
+
+[numthreads(16, 16, 1)]
+void SharpenAdaptive(uint3 id : SV_DispatchThreadID) {
+    SharpenPixel(id, 0.32, 4.0 / 255.0);
 }
 
 uint LumaByte(float3 rgb) {

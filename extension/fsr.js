@@ -143,7 +143,14 @@ fn pixel(location: vec2i) -> vec3f {
   let hitMin = min(minimum, e) / max(4.0 * maximum, epsilon);
   let hitMax = -(1.0 - max(maximum, e)) / max(4.0 * (1.0 - minimum), epsilon);
   let channel = max(-hitMin, hitMax);
-  let lobe = clamp(max(channel.r, max(channel.g, channel.b)), -0.1875, 0.0) * exp2(-0.5);
+  // Suppress RCAS gain on small isolated deviations, where sharpening
+  // amplifies codec noise between frames. Keep directional edges sharp.
+  let luma = vec3f(0.2126, 0.7152, 0.0722);
+  let range = dot(max(maximum, e) - min(minimum, e), luma);
+  let residual = abs(dot(e - 0.25 * (b + d + f + h), luma));
+  let noise = smoothstep(0.35, 0.9, residual / max(range, 0.001)) *
+    (1.0 - smoothstep(0.035, 0.10, range));
+  let lobe = clamp(max(channel.r, max(channel.g, channel.b)), -0.1875, 0.0) * exp2(-0.5) * (1.0 - noise);
   return vec4f((e + lobe * (b + d + f + h)) / (1.0 + 4.0 * lobe), 1.0);
 }
 `;

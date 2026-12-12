@@ -4,6 +4,7 @@
   "version": "0.18.5",
   "icons": {
     "16": "icons/frame-16.png",
+    "24": "icons/frame-24.png",
     "32": "icons/frame-32.png",
     "48": "icons/frame-48.png",
     "128": "icons/frame-128.png"
@@ -42,6 +43,7 @@
   "action": {
     "default_icon": {
       "16": "icons/frame-16.png",
+      "24": "icons/frame-24.png",
       "32": "icons/frame-32.png",
       "48": "icons/frame-48.png",
       "128": "icons/frame-128.png"

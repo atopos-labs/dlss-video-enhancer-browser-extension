@@ -15,7 +15,7 @@ window.addEventListener("message", async event => {
   let inFlight = 0;
   let initializedConfiguration;
   let streaming = avc && event.data.avc === true;
-  channel.onmessage = async ({ data: { id, pixels, width = 1920, height = 1080, still, layout, matrix, range, output, disableAvc, history, stream, detail } }) => {
+  channel.onmessage = async ({ data: { id, pixels, width = 1920, height = 1080, still, layout, matrix, range, output, disableAvc, history, stream, detail, dlss45 } }) => {
     if (disableAvc) { streaming = false; return; }
     if (!Number.isSafeInteger(id)) return;
     if (inFlight >= (streaming ? inFlightLimit : 2)) { channel.postMessage({ id, dropped: true }); return; }
@@ -31,10 +31,11 @@ window.addEventListener("message", async event => {
     }
     inFlight++;
     const useAvc = streaming && !still;
-    const configuration = width + "x" + height + ":" + output;
+    const configuration = width + "x" + height + ":" + output + (dlss45 ? ":4.5" : "");
     try {
       const query = new URLSearchParams({ id, width, height, layout, matrix, range, output, packing: useAvc ? (stream ? "avc-p" : "avc") : "lz4" });
       if (detail) query.set("detail", String(detail));
+      if (dlss45) query.set("model", "4.5");
       if (useAvc && stream) {
         query.set("epoch", stream.epoch);
         if (stream.highFidelity) query.set("fidelity", "high");
@@ -88,6 +89,7 @@ window.addEventListener("message", async event => {
         bridgeStart, bridgeEnd: performance.timeOrigin + performance.now(),
         asyncNvenc: avcPacket ? timing.includes("nvenc-async") : undefined,
         qp: Number(response.headers.get("X-DLSS-QP")) || undefined,
+        presetHint: response.headers.get("X-DLSS-Preset"),
         history: response.headers.get("X-DLSS-History"), reference, detail: detailLevel(Number(response.headers.get("X-DLSS-Detail"))) }, [wire]);
     } catch (error) {
       if (error instanceof TypeError && useAvc && configuration === initializedConfiguration) {

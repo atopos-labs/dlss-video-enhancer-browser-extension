@@ -2,6 +2,25 @@
 
 Tested on Windows with a GeForce RTX 4060 Laptop GPU. Earlier headless checks used NVIDIA driver 621.14 and Chrome 157.0.8103.80.
 
+## DLSS model hints, Adaptive detail and cuts
+
+Tested on an RTX 4060 Laptop GPU with [NVIDIA DLSS SDK 310.9.16](https://github.com/NVIDIA/DLSS/releases/tag/v310.9.16). The installed SDK already included presets M and L. Prefer DLSS 4.5 sends a hint when creating the feature. Chrome received the helper's L response for 720p to 4K and M for 1080p to 4K. The response records the request, not the model ultimately selected by the driver. Switching hints recreates the feature and starts a new encoder reference chain. The existing D3D11 helper now alternates between two input buffers and only updates its layout constants on changes. Chrome still copies decoded input to system memory.
+
+On three 11-frame compressed pans at 1080p to 4K, Auto and M produced byte-identical H.264 streams. Temporal history reset at the start and both scene changes after the update. It previously missed one cut. Chrome's GPU tests also cover a red-to-green cut at nearly equal luma and an isolated noisy pixel through FSR sharpening.
+
+For an independent check, the first 12 frames of [SVT Crowd Run from Xiph](https://media.xiph.org/video/derf/) were downscaled from 4K to 1080p with Lanczos and compressed with x264 at CRF 24. The native proof used the 30 FPS film profile and compared corresponding decoded frames against the original by index. This is a spatial comparison, not a real-time 50 FPS test. Mean SSIM was 0.813794 with Detail off, 0.811349 with Standard, and 0.812359 with Adaptive. The Adaptive result includes both filtering and lower encoder quantization (QP 13 vs 16). The prototype with stronger sharpening scored 0.810902. Experimental temporal mode scored 0.804289 after motion refinement versus 0.803941 previously. Both sharpening and temporal processing remain opt-in.
+
+With the 1080p23.976 local test pattern, the 11-second seek-and-loop check measured 57.45 processed FPS with the M hint and Adaptive, 202 ms to resume generation, zero reversals and zero fallbacks. Default settings gave 57.54 FPS and 160 ms. Each is a single run. Five-second steady tests with frame generation measured 59.33 FPS for DLSS and 59.86 FPS for FSR 1. These observations cannot establish a speed advantage for any preset.
+
+To repeat the combined playback check after building and registering the current helper, use a fresh test profile and the same fixture as the loop test below.
+
+```powershell
+$env:DLSS_TEST_BACKEND = "dlss"
+$env:DLSS_TEST_MODEL = "4.5"
+$env:DLSS_TEST_DETAIL = "3"
+node tools/chrome-test.mjs 'http://127.0.0.1:18765/tools/local.html?site' generation-loop
+```
+
 ## Version 0.18.0 — FSR 1 in Chrome
 
 On the RTX 4060 Laptop GPU, a five-second muted 1080p23.976 fixture produced 120 FSR frames at 1440p (23.99 FPS). At 4K with frame generation it presented 119 base frames and 178 generated frames (59.28 FPS), with one stale drop and 76.1 ms median picture lag. Both FSR runs used zero native helper starts. These samples cover one NVIDIA GPU.
@@ -10,7 +29,7 @@ On the RTX 4060 Laptop GPU, a five-second muted 1080p23.976 fixture produced 120
 
 ## Camera pans and frame pacing
 
-On the RTX 4060 Laptop GPU, the WebGPU pixel test translated the same textured image horizontally by −11, −6, 4, 7, and 12 pixels. Average absolute midpoint error fell from 24.85 to 0.15 on a 0–255 grayscale scale. That fixture renders at 256×144, so it does not exercise the flow image at output resolution; see the 4K pan regression below. The hard cut and appearing/disappearing title checks passed. The timing replay checks that each output tick advances the picture by 13–22 ms during uninterrupted 23.976 FPS playback on a 60 Hz clock.
+On the RTX 4060 Laptop GPU, the WebGPU pixel test translated the same textured image horizontally by −11, −6, 4, 7, and 12 pixels. Average absolute midpoint error fell from 24.85 to 0.15 on a 0–255 grayscale scale. That fixture renders at 256×144, so it does not exercise the flow image at output resolution; see the 4K pan regression below. The hard cut and appearing/disappearing title checks passed. The initial timing replay allowed picture steps between 13 and 22 ms. That range hid uneven motion at a reported 60 FPS.
 
 In five-second headless Chrome samples using the local 1080p23.976 fixture and the comparison divider, standalone generation presented 60.17 FPS with 56.7 ms median picture lag. Combined 4K DLSS and generation presented 59.13 FPS with 136 ms median lag. Both steady samples recorded zero presentation-order drops and zero fallbacks. A separate combined sample crossing the fixture loop averaged 43.31 FPS with one fallback and recovery.
 
@@ -29,9 +48,37 @@ The WebGPU frame generator originally estimated motion on a fixed 256×144 luma 
 
 The 512 grid keeps the old ±225-pixel pan reach by searching ±30 luma texels, uses a 5×5 one-texel match window, box-filters the source into the flow image, and refines each vector with a parabolic sub-pixel fit. A 3×3 medoid pass measures disagreement in luma texels and replaces a vector only when the neighbourhood is coherent and the medoid matches both endpoints better, so a small moving subject keeps its own vector. The disocclusion vote counts a thin translating stroke only when both warp directions fail, so a stroke that loses luma on one side and gains it on the other keeps one endpoint. The 35% temporal blend from 0.18.3 was removed after review because it could carry a cut into the next shot and had no regression test. Before full-resolution pan refinement, the 4K line-art benchmark reported up to 3.25 px of line-centroid error and 0.89 relative line-mass error for 2–6 px strokes. A 1024×576 guide trial reduced those to 1.54 px and 0.27 but raised the 135 px matched-pan error to 6.9. The original 256×144 fixture measured 0.43 after the disocclusion and medoid changes. With the registered helper, that revision’s combined 4K DLSS and generation sample held **59.9 FPS** with 180 generated frames, 112 ms median lag, and no drops or fallbacks.
 
-The full-resolution search checks small, coherent pans within ±16 source pixels and refines fractional matches on both axes. It uses the existing local motion field where the refined pan disagrees with the image or lacks a clear match. On the RTX 4060 Laptop GPU, all seven 25-pixel stress pans scored at most 0.26, both fractional pans scored at most 0.32, and the 135-pixel pan scored 0.25. The expanded test covers 45 combinations of horizontal, vertical and diagonal strokes, motion and interpolation time. It measured at most 0.13 px mean centroid error per case and 0.15 relative line-mass error. Erased strokes fail the metric, and a title appearing or disappearing over moving texture retains the expected state.
+### Full-resolution motion and frame pacing
 
-`node tools/pacing-test.mjs` now records the drawn media time, pair IDs, alpha and repeats for every refresh. The 23.976→60 replay reports **13.9028 and 20.8542 ms** picture-time steps (ratio 1.50), the expected two-endpoint 2:3 pulldown, with no repeats or reversals. Uniform steps need a third buffered endpoint and roughly one source interval of extra delay, so the scheduler was left unchanged and the metric is now guarded.
+For inputs at least 640 pixels wide, the GPU checks translations within ±40 pixels and an 11×11 region around the coarse motion estimate. It reduces the costs in parallel by row, refines promising matches at quarter-pixel spacing, and rejects ambiguous shifts. Independently moving regions still use local motion.
+
+Run `generation-proof-720p` and `generation-proof-4k` with the Chrome harness. Each resolution covers 21 pan cases including fast diagonal motion, 45 stroke checks, erased strokes, and a title appearing and disappearing. The midpoint error limit is 2 on a 0–255 scale. Each stroke case must retain all lines, have mean centroid error below one pixel and relative line-mass error below 0.35.
+
+`node tools/pacing-test.mjs` replays 23.976 FPS input at 60 Hz. Previously, picture time advanced by alternating steps of 13.90 and 20.85 ms. The scheduler now samples a continuous timeline and can advance to the next pair during a refresh when both frames are ready. If the next picture is missing it can still show the available endpoint. In the 175-refresh replay, steps ranged from 16.35 to 17.07 ms with no repeats or reversals. The test checks interpolation weights, a stalled clock, and a seek into 60 FPS material.
+
+For an 11-second playback test, use a looping 1080p23.976 fixture in `.test/local-24fps.mp4` lasting at least 12 seconds. The DLSS case requires the registered helper. Run each backend separately.
+
+```powershell
+$env:DLSS_TEST_BACKEND = "dlss"  # source, fsr, or dlss
+node tools/chrome-test.mjs 'http://127.0.0.1:18765/tools/local.html?site' generation-loop
+```
+
+The observer counts distinct processed timestamps across a seek and a loop. Time showing the original video during recovery counts against processed FPS. It checks for at least 50 FPS, no backward steps outside the loop, median step error at most 1 ms, and generation resuming within 500 ms of the loop. This measures submitted pictures in headless Chrome. It cannot confirm physical display timing.
+
+On the RTX 4060 Laptop GPU, the 1080p23.976 test pattern gave the following results. Each row is one 11-second sample. The baseline was commit `1fa312e`. GPU and transport load varied between runs.
+
+| Frame generation mode | Processed FPS | Loop to first generated frame | Gaps over 25 ms | Fallbacks |
+|---|---:|---:|---:|---:|
+| 1080p standalone | 57.79 | 139 ms | 2 | 0 |
+| 4K FSR | 57.78 | 146 ms | 1 | 0 |
+| 4K DLSS baseline | 40.63 | 1,944 ms | 13 | 2 |
+| 4K DLSS run 1 | 53.99 | 167 ms | 4 | 1 |
+| 4K DLSS run 2 | 56.97 | 209 ms | 12 | 0 |
+| 4K DLSS run 3 | 53.35 | 215 ms | 11 | 1 |
+
+All updated runs kept forward order. Both DLSS fallbacks recovered. Median DLSS picture lag across the three runs ranged from 122 to 127 ms. The 95th percentile of absolute error from a 16.67 ms media-time step was 0.40 ms in each DLSS run, down from 6.24 ms in the baseline. This metric describes motion between submitted images and excludes the loop boundary.
+
+In a separate controlled quality test, three still images were each panned at 720p and 4K, then encoded as 11-frame H.264 clips at CRF 18. Each frame moved 13 pixels horizontally and 3 vertically. Chrome decoded the clips and the GPU interpolated frames 1, 3, 5, 7 and 9 from their immediate neighbours. Mean absolute RGB error against the 30 withheld frames in a central 640×288 crop fell from 4.67 to 0.53 on a 0–255 scale. This tests coherent camera motion. It does not measure upscaling fidelity or predict performance on independently moving subjects.
 
 `restore()` drains queued pictures without resetting the learned delay. `attach()` tolerates a detached video, and a completed handoff resets the recovery backoff. The standalone Chrome test simulates a transient WebGPU initialization failure and checks that generation resumes after the retry delay. It also checks overlay and debug HUD alignment inside a translated, scaled player.
 

@@ -3,7 +3,7 @@ function formatDebugReport(report) {
   const number = value => Number.isFinite(value) ? value.toFixed(1) : "—";
   const yesNo = value => value == null ? "—" : value ? "yes" : "no";
   const size = (width, height) => width && height ? width + " × " + height : "—";
-  const detail = value => ["Off", "Standard", "Strong"][value] ?? "—";
+  const detail = value => ["Off", "Standard", "Strong", "Adaptive"][value] ?? "—";
   const distribution = (label, data) => label.padEnd(16) + (data ?
     number(data.median).padStart(7) + number(data.p95).padStart(8) + String(data.samples).padStart(6) :
     "      —       —     0");
@@ -13,6 +13,8 @@ function formatDebugReport(report) {
     "Target     " + size(report.outputWidth, report.outputHeight),
     ...(report.dlssEnabled && report.outputChoice === autoOutput ? ["Auto downshifts   " + report.autoDownshifts] : []),
     "Picture    " + (report.processedVisible ? report.fsrEnabled ? "FSR 1" : report.dlssEnabled ? "DLSS" : "Frame generation" : "Original"),
+    ...(report.fsrEnabled ? ["FSR 1.0    WebGPU · AMD reference v" + fsrReferenceVersion] :
+      report.dlssEnabled ? ["DLSS SDK   " + dlssSdkVersion] : []),
     "Extension  " + report.extensionVersion,
     "Transport  " + (report.helperReady ? report.streaming ? "H.264 hardware stream" : "Lossless NV12" : "—"),
     "NVENC mode " + (report.asyncNvenc == null ? "—" : report.asyncNvenc ? "Asynchronous" : "Synchronous"),
@@ -57,7 +59,8 @@ function formatDebugReport(report) {
     "PROCESSING",
     "Inter-frame encoding / QP   " + yesNo(report.interframe) + " / " + (report.qp ?? "—"),
     "Detail  selected / shown   " + detail(report.detailBoost) + " / " + (report.processedVisible ? detail(report.shownDetail) : "—"),
-    "Helper detail limit   " + detail(report.maxDetailLevel),
+    "Adaptive detail supported   " + yesNo(report.maxDetailLevel >= 3),
+    "DLSS preset hint   " + (report.dlssEnabled ? report.presetHint || (report.dlss45 ? "Pending" : "Auto") : "—"),
     "Temporal  selected / supported   " + yesNo(report.temporal) + " / " + yesNo(report.temporalSupported),
     "Last frame history   " + (report.shownHistory ?? "—"),
     "History reused / reset   " + report.historyFrames + " / " + report.historyResets,
